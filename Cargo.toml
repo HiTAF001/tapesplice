@@ -1,0 +1,23 @@
+[package]
+name = "ekyeri"
+version = "0.1.0"
+edition = "2021"
+description = "Join videos from different cameras into one file, re-encoding only what has to be re-encoded"
+license = "MIT"
+readme = "README.md"
+keywords = ["video", "merge", "ffmpeg", "lossless", "gopro"]
+categories = ["multimedia::video", "gui"]
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "wayland", "x11"] }
+serde_json = "1"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

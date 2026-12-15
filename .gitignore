@@ -1,0 +1,9 @@
+/target
+# Machine-specific build environment
+/tools/env_windows_gnu.sh
+# Never commit footage
+*.mp4
+*.mov
+*.MP4
+*.MOV
+*.mkv
