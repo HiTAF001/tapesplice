@@ -2390,6 +2390,7 @@ fn sheet_row_ui(ui: &mut egui::Ui, label: &str, add_value: impl FnOnce(&mut egui
             Vec2::new(LABEL_COL_W, 18.0),
             Layout::left_to_right(Align::Min),
             |ui| {
+                ui.set_min_width(LABEL_COL_W);
                 ui.label(RichText::new(label).size(12.0).color(INK2));
             },
         );
