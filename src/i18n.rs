@@ -1,10 +1,11 @@
 //! Language selection, Turkish/English copy, formatting, and settings persistence.
 
 use crate::engine::Report;
-use crate::ff::Codec;
+use crate::ff::{Caps, Codec, Encoder};
 use crate::plan::{Item, Plan, Target, Why};
 use crate::probe::{Clip, Light};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
@@ -134,6 +135,9 @@ impl SavedSettings {
 
 /// Precise timecode: `m:ss.cc` under one hour, `h:mm:ss.cc` at or above one hour.
 pub fn fmt_timecode(secs: f64) -> String {
+    if !secs.is_finite() {
+        return "0:00.00".into();
+    }
     let cs_total = (secs.max(0.0) * 100.0).round() as u64;
     let cs = cs_total % 100;
     let total_s = cs_total / 100;
@@ -149,6 +153,9 @@ pub fn fmt_timecode(secs: f64) -> String {
 
 /// Whole-second duration: `m:ss` under one hour, `h:mm:ss` at or above one hour.
 pub fn fmt_hms(secs: f64) -> String {
+    if !secs.is_finite() {
+        return "0:00".into();
+    }
     let total_s = secs.max(0.0).round() as u64;
     let s = total_s % 60;
     let m = (total_s / 60) % 60;
@@ -158,6 +165,36 @@ pub fn fmt_hms(secs: f64) -> String {
     } else {
         format!("{m}:{s:02}")
     }
+}
+
+/// Percent formatting: Turkish `%50`, English `50%`.
+pub fn fmt_percent(lang: Lang, pct: u32) -> String {
+    match lang {
+        Lang::Tr => format!("%{pct}"),
+        Lang::En => format!("{pct}%"),
+    }
+}
+
+/// Format a `SystemTime` as UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) so it sorts alongside `clip.created`.
+pub fn system_time_to_iso(t: SystemTime) -> String {
+    let secs = t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
 /// Decimal number with comma in Turkish and dot in English.
@@ -202,7 +239,7 @@ pub fn fmt_bytes(lang: Lang, bytes: u64) -> String {
 }
 
 pub fn fmt_eta(lang: Lang, secs: f64) -> String {
-    let s = secs.max(0.0).round() as u64;
+    let s = if secs.is_finite() { secs.max(0.0).round() as u64 } else { 0 };
     if s < 60 {
         let s = s.max(1);
         match lang {
@@ -245,6 +282,22 @@ fn tr_possessive(n: usize) -> &'static str {
                 }
             }
         },
+    }
+}
+
+pub fn encoder_label(lang: Lang, caps: &Caps) -> &'static str {
+    let enc = if caps.h264 != Encoder::Software {
+        caps.h264
+    } else if caps.hevc != Encoder::Software {
+        caps.hevc
+    } else {
+        Encoder::Software
+    };
+    match enc {
+        Encoder::Nvenc => lang.t("NVENC (ekran kartı)", "NVENC (graphics card)"),
+        Encoder::Qsv => lang.t("QSV (ekran kartı)", "QSV (graphics card)"),
+        Encoder::Amf => lang.t("AMF (ekran kartı)", "AMF (graphics card)"),
+        Encoder::Software => lang.t("x264/x265 (işlemci, yavaş)", "x264/x265 (processor, slow)"),
     }
 }
 
@@ -333,8 +386,8 @@ pub fn why_sentence(lang: Lang, clip: &Clip, target: &Target, item: &Item) -> St
             Why::Everywhere => {
                 return lang
                     .t(
-                        "Çevrilir: her yerde oynatım (H.264 SDR).",
-                        "Re-encoded: play everywhere (H.264 SDR).",
+                        "Çevrilir: her yerde açılsın (H.264 SDR).",
+                        "Re-encoded: plays everywhere (H.264 SDR).",
                     )
                     .to_string();
             }
@@ -438,18 +491,14 @@ pub fn summary_sentence(lang: Lang, plan: &Plan, free: Option<u64>) -> (String, 
 
 pub fn progress_sentence(lang: Lang, done: f64, left: Option<f64>, take: usize, total: usize) -> String {
     let pc = (done.clamp(0.0, 1.0) * 100.0).round() as u32;
-    let base = match (lang, left) {
-        (Lang::Tr, Some(l)) => format!("%{pc}, {}", fmt_eta(lang, l)),
-        (Lang::Tr, None) => format!("%{pc}"),
-        (Lang::En, Some(l)) => format!("{pc}%, {}", fmt_eta(lang, l)),
-        (Lang::En, None) => format!("{pc}%"),
+    let pct = fmt_percent(lang, pc);
+    let base = match left {
+        Some(l) => format!("{pct}, {}", fmt_eta(lang, l)),
+        None => pct,
     };
     if total > 1 {
         let idx = (take + 1).min(total);
-        match lang {
-            Lang::Tr => format!("{base} ({idx}/{total})"),
-            Lang::En => format!("{base} ({idx}/{total})"),
-        }
+        format!("{base} ({idx}/{total})")
     } else {
         base
     }
@@ -457,13 +506,14 @@ pub fn progress_sentence(lang: Lang, done: f64, left: Option<f64>, take: usize, 
 
 pub fn checking_sentence(lang: Lang, frac: f64) -> String {
     let pc = (frac.clamp(0.0, 1.0) * 100.0).round() as u32;
+    let pct = fmt_percent(lang, pc);
     match lang {
-        Lang::Tr => format!("Geçişler kontrol ediliyor, %{pc}."),
-        Lang::En => format!("Checking joins, {pc}%."),
+        Lang::Tr => format!("Geçişler kontrol ediliyor, {pct}."),
+        Lang::En => format!("Checking joins, {pct}."),
     }
 }
 
-pub fn done_sentence(lang: Lang, report: &Report, is_short: bool) -> String {
+pub fn done_sentence(lang: Lang, report: &Report, is_short: bool, hevc_note: bool) -> String {
     let dur = fmt_hms(report.seconds);
     if is_short {
         return match lang {
@@ -471,39 +521,47 @@ pub fn done_sentence(lang: Lang, report: &Report, is_short: bool) -> String {
             Lang::En => format!("Done, {dur}. Vertical video saved."),
         };
     }
-    if report.clean() {
-        return match (lang, report.joins) {
+    let mut text = if report.clean() {
+        match (lang, report.joins) {
             (Lang::Tr, 0) => format!("Bitti, {dur}. Kare sayısı kontrol edildi."),
             (Lang::Tr, j) => format!("Bitti, {dur}. Kare sayısı ve {j} geçiş kontrol edildi."),
             (Lang::En, 0) => format!("Done, {dur}. Frame count checked."),
             (Lang::En, 1) => format!("Done, {dur}. Frame count and 1 join checked."),
             (Lang::En, j) => format!("Done, {dur}. Frame count and {j} joins checked."),
-        };
-    }
-    let mut notes = Vec::new();
-    if !report.bad_joins.is_empty() {
-        let tcs: Vec<String> = report.bad_joins.iter().map(|t| fmt_hms(*t)).collect();
-        match lang {
-            Lang::Tr => notes.push(format!("şu noktalara bak: {}", tcs.join(", "))),
-            Lang::En => notes.push(format!("check at {}", tcs.join(", "))),
         }
-    }
-    if report.frames != report.expected_frames {
-        match lang {
-            Lang::Tr => notes.push(format!(
-                "beklenen {} yerine {} kare",
-                report.expected_frames, report.frames
-            )),
-            Lang::En => notes.push(format!(
-                "{} of {} expected frames",
-                report.frames, report.expected_frames
-            )),
+    } else {
+        let mut notes = Vec::new();
+        if !report.bad_joins.is_empty() {
+            let tcs: Vec<String> = report.bad_joins.iter().map(|t| fmt_hms(*t)).collect();
+            match lang {
+                Lang::Tr => notes.push(format!("şu noktalara bak: {}", tcs.join(", "))),
+                Lang::En => notes.push(format!("check at {}", tcs.join(", "))),
+            }
         }
+        if report.frames != report.expected_frames {
+            match lang {
+                Lang::Tr => notes.push(format!(
+                    "beklenen {} yerine {} kare",
+                    report.expected_frames, report.frames
+                )),
+                Lang::En => notes.push(format!(
+                    "{} of {} expected frames",
+                    report.frames, report.expected_frames
+                )),
+            }
+        }
+        match lang {
+            Lang::Tr => format!("Bitti, {dur}. Kontrol gerek: {}.", notes.join("; ")),
+            Lang::En => format!("Done, {dur}. Review needed: {}.", notes.join("; ")),
+        }
+    };
+    if hevc_note {
+        text.push_str(lang.t(
+            " iPhone'da açılmayabilir; gerekirse Ayarlar'da \"Her yerde açılsın\" seç.",
+            " It may not open on iPhones; if needed choose \"Plays everywhere\" in Settings.",
+        ));
     }
-    match lang {
-        Lang::Tr => format!("Bitti, {dur}. Kontrol gerek: {}.", notes.join("; ")),
-        Lang::En => format!("Done, {dur}. Review needed: {}.", notes.join("; ")),
-    }
+    text
 }
 
 pub fn unreadable_sentence(lang: Lang, files: &[String]) -> String {
@@ -569,6 +627,22 @@ mod tests {
         assert_eq!(fmt_hms(0.0), "0:00");
         assert_eq!(fmt_hms(65.4), "1:05");
         assert_eq!(fmt_hms(3965.0), "1:06:05");
+        assert_eq!(fmt_percent(Lang::Tr, 50), "%50");
+        assert_eq!(fmt_percent(Lang::En, 50), "50%");
+    }
+
+    #[test]
+    fn iso_time_and_hevc_done_note() {
+        assert_eq!(system_time_to_iso(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        let t = UNIX_EPOCH + std::time::Duration::from_secs(1_765_853_254);
+        assert_eq!(system_time_to_iso(t), "2025-12-16T02:47:34Z");
+
+        let r = Report { seconds: 65.0, frames: 3900, expected_frames: 3900, joins: 2, ..Default::default() };
+        let tr = done_sentence(Lang::Tr, &r, false, true);
+        assert!(tr.contains("iPhone'da açılmayabilir; gerekirse Ayarlar'da \"Her yerde açılsın\" seç."));
+        let en = done_sentence(Lang::En, &r, false, true);
+        assert!(en.contains("It may not open on iPhones; if needed choose \"Plays everywhere\" in Settings."));
+        assert!(!done_sentence(Lang::Tr, &r, false, false).contains("iPhone"));
     }
 
     #[test]

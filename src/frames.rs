@@ -149,9 +149,9 @@ impl FrameCache {
             workers.push(std::thread::spawn(move || loop {
                 let req = {
                     let (lock, cv) = &*q;
-                    let mut guard = lock.lock().unwrap();
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !guard.stop && guard.items.is_empty() {
-                        guard = cv.wait(guard).unwrap();
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
                     if guard.stop {
                         return;
@@ -177,9 +177,9 @@ impl FrameCache {
             workers.push(std::thread::spawn(move || loop {
                 let req = {
                     let (lock, cv) = &*slot;
-                    let mut guard = lock.lock().unwrap();
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     while !guard.stop && guard.latest.is_none() {
-                        guard = cv.wait(guard).unwrap();
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                     }
                     if guard.stop {
                         return;
@@ -282,7 +282,7 @@ impl FrameCache {
                 fast_seek: true,
             };
             let (lock, cv) = &*self.thumb_q;
-            let mut guard = lock.lock().unwrap();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             if guard.items.len() > 160 {
                 if let Some(dropped) = guard.items.pop_front() {
                     self.pending_thumbs.remove(&dropped.key);
@@ -331,7 +331,7 @@ impl FrameCache {
                 fast_seek: false,
             };
             let (lock, cv) = &*self.monitor_slot;
-            let mut guard = lock.lock().unwrap();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.latest = Some(req);
             cv.notify_one();
         }
@@ -344,13 +344,13 @@ impl Drop for FrameCache {
     fn drop(&mut self) {
         {
             let (lock, cv) = &*self.thumb_q;
-            let mut guard = lock.lock().unwrap();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.stop = true;
             cv.notify_all();
         }
         {
             let (lock, cv) = &*self.monitor_slot;
-            let mut guard = lock.lock().unwrap();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.stop = true;
             cv.notify_all();
         }

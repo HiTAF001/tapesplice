@@ -1,20 +1,20 @@
 //! Editing-bench desktop window for Ekyeri (eframe/egui 0.31).
 
 use crate::engine::{self, Event, Report};
-use crate::ff::{Caps, Encoder, Tools};
+use crate::ff::{Caps, Codec, Tools};
 use crate::frames::FrameCache;
 use crate::i18n::{
-    checking_sentence, done_sentence, fmt_bytes, fmt_hms, fmt_timecode, light_label, picture_label,
-    progress_sentence, sound_label, summary_sentence, unreadable_sentence, why_sentence, Lang,
-    SavedSettings,
+    checking_sentence, done_sentence, encoder_label, fmt_bytes, fmt_hms, fmt_percent, fmt_timecode,
+    light_label, picture_label, progress_sentence, sound_label, summary_sentence,
+    system_time_to_iso, unreadable_sentence, why_sentence, Lang, SavedSettings,
 };
 use crate::plan::{plan, Mode, Options, Plan, Take};
 use crate::probe::{probe, Clip};
 use crate::shorts;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId,
-    Key, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Shadow, Stroke, StrokeKind,
-    TextStyle, Vec2, ViewportCommand,
+    FontTweak, IconData, Key, Layout, Margin, Pos2, Rect, Response, RichText, Sense, Shadow,
+    Stroke, StrokeKind, TextStyle, Vec2, ViewportCommand,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -32,6 +32,8 @@ const DIM: Color32 = Color32::from_rgba_premultiplied(0x19 / 2, 0x1A / 2, 0x18 /
 
 const MIN_STRIP_W: f32 = 70.0;
 const STRIP_GAP: f32 = 1.5;
+const STRIP_H: f32 = 114.0;
+const LABEL_COL_W: f32 = 92.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RightPanel {
@@ -48,12 +50,25 @@ enum ScrubDrag {
     CutOut,
 }
 
+enum AutoRun {
+    Join(PathBuf),
+    Short(PathBuf),
+}
+
+enum ShotTrigger {
+    Idle,
+    Progress(f64),
+    Done,
+}
+
 enum UiMsg {
+    ToolsLocated(Option<Tools>),
     CapsReady(Caps),
-    ProbeDone { clips: Vec<Clip>, failed: Vec<String> },
+    FreeSpace(PathBuf, Option<u64>),
+    ProbeDone { clips: Vec<(Clip, String)>, failed: Vec<String> },
     JobEvent(Event),
     PickedAddFiles(Vec<PathBuf>),
-    PickedFfmpegDir(PathBuf),
+    PickedFfmpegDir(PathBuf, Option<Tools>),
     PickedJoinOut(PathBuf),
     PickedShortOut(PathBuf),
     DialogClosed,
@@ -61,6 +76,7 @@ enum UiMsg {
 
 struct RunningJob {
     is_short: bool,
+    hevc_note: bool,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
     done: f64,
@@ -72,14 +88,16 @@ struct RunningJob {
 
 enum FinishState {
     None,
-    Done { report: Report, is_short: bool },
+    Done { report: Report, is_short: bool, hevc_note: bool },
     Failed(String),
 }
 
 struct ShotState {
     path: PathBuf,
-    idle_since: Option<Instant>,
+    trigger: ShotTrigger,
+    timer_since: Option<Instant>,
     requested: bool,
+    captured: bool,
     frames_after_ready: u32,
 }
 
@@ -87,6 +105,7 @@ struct App {
     lang: Lang,
     saved: SavedSettings,
     tools: Option<Tools>,
+    tools_locating: bool,
     caps: Option<Caps>,
     caps_loading: bool,
     frames: Option<FrameCache>,
@@ -95,6 +114,8 @@ struct App {
     options: Options,
     plan: Option<Plan>,
     free_bytes: Option<u64>,
+    free_dir: Option<PathBuf>,
+    free_loading: bool,
     selected: usize,
     playhead: f64,
     short_pos: f64,
@@ -117,12 +138,16 @@ struct App {
 
     shot: Option<ShotState>,
     initial_view: Option<RightPanel>,
+    initial_cut: Option<(f64, f64)>,
+    auto_run: Option<AutoRun>,
 }
 
 pub fn run(initial_files: Vec<String>) -> i32 {
+    let saved = SavedSettings::load();
     let paths: Vec<PathBuf> = initial_files.into_iter().map(PathBuf::from).collect();
     let viewport = egui::ViewportBuilder::default()
         .with_title("ekyeri")
+        .with_icon(Arc::new(make_icon()))
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([900.0, 600.0])
         .with_drag_and_drop(true);
@@ -133,7 +158,7 @@ pub fn run(initial_files: Vec<String>) -> i32 {
         options,
         Box::new(move |cc| {
             setup_style(&cc.egui_ctx);
-            Ok(Box::new(App::new(cc.egui_ctx.clone(), paths)))
+            Ok(Box::new(App::new(cc.egui_ctx.clone(), saved, paths)))
         }),
     ) {
         Ok(()) => 0,
@@ -144,17 +169,71 @@ pub fn run(initial_files: Vec<String>) -> i32 {
     }
 }
 
+/// 64x64 RGBA icon: tape-white square with ink border, two grey film pieces meeting at a slanted red cut line.
+fn make_icon() -> IconData {
+    const N: usize = 64;
+    let mut rgba = vec![0u8; N * N * 4];
+    let put = |buf: &mut [u8], x: usize, y: usize, c: Color32| {
+        let i = (y * N + x) * 4;
+        buf[i] = c.r();
+        buf[i + 1] = c.g();
+        buf[i + 2] = c.b();
+        buf[i + 3] = 255;
+    };
+    for y in 0..N {
+        for x in 0..N {
+            // Outer 3 px ink border on tape-white square.
+            if x < 3 || x >= N - 3 || y < 3 || y >= N - 3 {
+                put(&mut rgba, x, y, INK);
+                continue;
+            }
+            // Slanted cut line from (37, 7) to (27, 57): x_cut(y) = 32 + (32 - y) * 0.2
+            let xf = x as f32 + 0.5;
+            let yf = y as f32 + 0.5;
+            let x_cut = 32.0 + (32.0 - yf) * 0.20;
+            // Perpendicular distance to the line x - x_cut = 0 (normalized by sqrt(1 + 0.2^2)).
+            let dist = (xf - x_cut).abs() / 1.0198;
+
+            if y >= 7 && y < N - 7 && dist <= 2.2 {
+                put(&mut rgba, x, y, RED);
+                continue;
+            }
+
+            // Two grey film pieces inside [8..56] x [15..49].
+            let in_film = x >= 8 && x < N - 8 && y >= 15 && y < N - 15;
+            if in_film {
+                let on_edge = x < 10 || x >= N - 10 || y < 17 || y >= N - 17;
+                if on_edge {
+                    put(&mut rgba, x, y, INK);
+                } else if xf < x_cut {
+                    put(&mut rgba, x, y, TABLE);
+                } else {
+                    put(&mut rgba, x, y, WELL);
+                }
+            } else {
+                put(&mut rgba, x, y, TAPE);
+            }
+        }
+    }
+    IconData { rgba, width: N as u32, height: N as u32 }
+}
+
 fn setup_style(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
     let mut loaded = Vec::new();
-    for (name, path) in [
-        ("bahnschrift", r"C:\Windows\Fonts\bahnschrift.ttf"),
-        ("segoeui", r"C:\Windows\Fonts\segoeui.ttf"),
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            fonts.font_data.insert(name.to_owned(), Arc::new(FontData::from_owned(bytes)));
-            loaded.push(name.to_owned());
-        }
+    // Bahnschrift has a 20% hhea line gap and low ascent; shifting baseline down by 0.16 em
+    // centres capitals optically in buttons and tape labels while keeping descenders inside row height.
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\bahnschrift.ttf") {
+        let data = FontData::from_owned(bytes).tweak(FontTweak {
+            baseline_offset_factor: 0.16,
+            ..Default::default()
+        });
+        fonts.font_data.insert("bahnschrift".to_owned(), Arc::new(data));
+        loaded.push("bahnschrift".to_owned());
+    }
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+        fonts.font_data.insert("segoeui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+        loaded.push("segoeui".to_owned());
     }
     if !loaded.is_empty() {
         if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
@@ -205,11 +284,63 @@ fn setup_style(ctx: &egui::Context) {
     });
 }
 
+fn parse_env_cut() -> Option<(f64, f64)> {
+    let raw = std::env::var("EKYERI_CUT").ok()?;
+    let (a, b) = raw.trim().split_once('-')?;
+    let cin = a.trim().parse::<f64>().ok()?;
+    let cout = b.trim().parse::<f64>().ok()?;
+    (cin.is_finite() && cout.is_finite()).then_some((cin, cout))
+}
+
+fn parse_env_shot() -> Option<ShotState> {
+    let path = std::env::var("EKYERI_SHOT").ok()?;
+    if path.trim().is_empty() {
+        return None;
+    }
+    let trigger = match std::env::var("EKYERI_SHOT_AT").ok() {
+        Some(v) => {
+            let s = v.trim().to_ascii_lowercase();
+            if s == "done" {
+                ShotTrigger::Done
+            } else if let Ok(f) = s.parse::<f64>() {
+                ShotTrigger::Progress(f.clamp(0.0, 1.0))
+            } else {
+                ShotTrigger::Idle
+            }
+        }
+        None => ShotTrigger::Idle,
+    };
+    Some(ShotState {
+        path: PathBuf::from(path),
+        trigger,
+        timer_since: None,
+        requested: false,
+        captured: false,
+        frames_after_ready: 0,
+    })
+}
+
+fn parse_env_run() -> Option<AutoRun> {
+    if let Ok(p) = std::env::var("EKYERI_RUN_SHORT") {
+        if !p.trim().is_empty() {
+            return Some(AutoRun::Short(PathBuf::from(p)));
+        }
+    }
+    if let Ok(p) = std::env::var("EKYERI_RUN") {
+        if !p.trim().is_empty() {
+            return Some(AutoRun::Join(PathBuf::from(p)));
+        }
+    }
+    None
+}
+
+fn save_settings_async(saved: SavedSettings) {
+    std::thread::spawn(move || saved.save());
+}
+
 impl App {
-    fn new(ctx: egui::Context, initial_files: Vec<PathBuf>) -> App {
-        let saved = SavedSettings::load();
+    fn new(ctx: egui::Context, saved: SavedSettings, initial_files: Vec<PathBuf>) -> App {
         let lang = Lang::from_env().or(saved.lang).unwrap_or_else(Lang::detect);
-        let tools = Tools::locate(saved.ffmpeg_dir.as_deref());
         let (tx, rx) = mpsc::channel();
 
         let initial_view = std::env::var("EKYERI_VIEW").ok().and_then(|v| {
@@ -219,20 +350,25 @@ impl App {
                 _ => None,
             }
         });
-        let shot = std::env::var("EKYERI_SHOT")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|p| ShotState {
-                path: PathBuf::from(p),
-                idle_since: None,
-                requested: false,
-                frames_after_ready: 0,
-            });
+        let shot = parse_env_shot();
+        let initial_cut = parse_env_cut();
+        let auto_run = parse_env_run();
 
-        let mut app = App {
+        // Locate FFmpeg on a background thread so startup never blocks the UI thread.
+        let saved_ff = saved.ffmpeg_dir.clone();
+        let tx_loc = tx.clone();
+        let ctx_loc = ctx.clone();
+        std::thread::spawn(move || {
+            let found = Tools::locate(saved_ff.as_deref());
+            let _ = tx_loc.send(UiMsg::ToolsLocated(found));
+            ctx_loc.request_repaint();
+        });
+
+        App {
             lang,
             saved,
             tools: None,
+            tools_locating: true,
             caps: None,
             caps_loading: false,
             frames: None,
@@ -240,6 +376,8 @@ impl App {
             options: Options::default(),
             plan: None,
             free_bytes: None,
+            free_dir: None,
+            free_loading: false,
             selected: 0,
             playhead: 0.0,
             short_pos: 0.5,
@@ -261,16 +399,14 @@ impl App {
             rx,
             shot,
             initial_view,
-        };
-
-        if let Some(t) = tools {
-            app.set_tools(&ctx, t);
+            initial_cut,
+            auto_run,
         }
-        app
     }
 
     fn set_tools(&mut self, ctx: &egui::Context, tools: Tools) {
         self.tools = Some(tools.clone());
+        self.tools_locating = false;
         self.caps = None;
         self.caps_loading = true;
         self.frames = Some(FrameCache::new(ctx.clone(), tools.clone(), false));
@@ -307,7 +443,18 @@ impl App {
             let mut failed = Vec::new();
             for p in expanded {
                 match probe(&tools, &p) {
-                    Ok(c) => clips.push(c),
+                    Ok(c) => {
+                        let sort_time = if !c.created.is_empty() {
+                            c.created.clone()
+                        } else {
+                            std::fs::metadata(&p)
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .map(system_time_to_iso)
+                                .unwrap_or_default()
+                        };
+                        clips.push((c, sort_time));
+                    }
                     Err(_) => {
                         let name = p
                             .file_name()
@@ -322,32 +469,59 @@ impl App {
         });
     }
 
-    fn recompute_plan(&mut self) {
+    fn request_free_space(&mut self, ctx: &egui::Context) {
+        let dir = self.takes.first().and_then(|t| {
+            let p = t.clip.path.parent().filter(|p| !p.as_os_str().is_empty());
+            p.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok())
+        });
+        if dir == self.free_dir {
+            return;
+        }
+        self.free_dir = dir.clone();
+        self.free_bytes = None;
+        let Some(dir) = dir else {
+            self.free_loading = false;
+            return;
+        };
+        self.free_loading = true;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let bytes = engine::free_space(&dir);
+            let _ = tx.send(UiMsg::FreeSpace(dir, bytes));
+            ctx.request_repaint();
+        });
+    }
+
+    fn recompute_plan(&mut self, ctx: &egui::Context) {
         self.plan = plan(&self.takes, &self.options);
-        self.free_bytes = self
-            .takes
-            .first()
-            .and_then(|t| {
-                let p = t.clip.path.parent().filter(|p| !p.as_os_str().is_empty());
-                p.map(Path::to_path_buf).or_else(|| std::env::current_dir().ok())
-            })
-            .and_then(|p| engine::free_space(&p));
         if self.takes.is_empty() {
             self.selected = 0;
             self.playhead = 0.0;
+            self.free_dir = None;
+            self.free_bytes = None;
+            self.free_loading = false;
             if self.right_panel == RightPanel::Short {
                 self.right_panel = RightPanel::Sheet;
             }
         } else {
             self.selected = self.selected.min(self.takes.len() - 1);
-            let dur = self.takes[self.selected].clip.duration;
-            self.playhead = self.playhead.clamp(0.0, dur);
+            if let Some(t) = self.takes.get(self.selected) {
+                self.playhead = self.playhead.clamp(0.0, t.clip.duration);
+            }
+            self.request_free_space(ctx);
         }
     }
 
     fn poll_messages(&mut self, ctx: &egui::Context) {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
+                UiMsg::ToolsLocated(found) => {
+                    self.tools_locating = false;
+                    if let Some(t) = found {
+                        self.set_tools(ctx, t);
+                    }
+                }
                 UiMsg::CapsReady(caps) => {
                     let placebo = caps.placebo;
                     self.caps = Some(caps);
@@ -356,31 +530,41 @@ impl App {
                         fc.set_placebo(placebo);
                     }
                 }
+                UiMsg::FreeSpace(dir, bytes) => {
+                    if self.free_dir.as_ref() == Some(&dir) {
+                        self.free_bytes = bytes;
+                        self.free_loading = false;
+                    }
+                }
                 UiMsg::ProbeDone { mut clips, failed } => {
                     self.probing = self.probing.saturating_sub(1);
                     let was_empty = self.takes.is_empty();
                     if was_empty {
-                        clips.sort_by(|a, b| {
-                            (a.created.is_empty(), a.created.as_str(), a.name().to_lowercase())
-                                .cmp(&(
-                                    b.created.is_empty(),
-                                    b.created.as_str(),
-                                    b.name().to_lowercase(),
-                                ))
-                        });
+                        sort_probed_clips(&mut clips);
                     }
-                    for c in clips {
+                    for (c, _) in clips {
                         self.takes.push(Take::new(c));
                     }
                     self.unreadable = failed;
                     if was_empty && !self.takes.is_empty() {
                         self.selected = 0;
                         self.playhead = 0.0;
+                        if let Some((a, b)) = self.initial_cut.take() {
+                            if let Some(t0) = self.takes.first_mut() {
+                                let dur = t0.clip.duration;
+                                let min_len = t0.clip.fps.step().max(0.1);
+                                let cin = a.clamp(0.0, (dur - min_len).max(0.0));
+                                let cout = b.clamp((cin + min_len).min(dur), dur);
+                                t0.cut_in = cin;
+                                t0.cut_out = cout;
+                                self.playhead = cin;
+                            }
+                        }
                         if let Some(view) = self.initial_view.take() {
                             self.right_panel = view;
                         }
                     }
-                    self.recompute_plan();
+                    self.recompute_plan(ctx);
                 }
                 UiMsg::JobEvent(ev) => match ev {
                     Event::Progress { done, at, left, take } => {
@@ -398,9 +582,12 @@ impl App {
                         }
                     }
                     Event::Done(report) => {
-                        let is_short = self.job.as_ref().is_some_and(|j| j.is_short);
+                        let (is_short, hevc_note) = self
+                            .job
+                            .as_ref()
+                            .map_or((false, false), |j| (j.is_short, j.hevc_note));
                         self.finish_job();
-                        self.finish = FinishState::Done { report, is_short };
+                        self.finish = FinishState::Done { report, is_short, hevc_note };
                     }
                     Event::Cancelled => {
                         self.finish_job();
@@ -415,11 +602,11 @@ impl App {
                     self.dialog_open = false;
                     self.enqueue_probe(ctx, files);
                 }
-                UiMsg::PickedFfmpegDir(dir) => {
+                UiMsg::PickedFfmpegDir(dir, found) => {
                     self.dialog_open = false;
-                    if let Some(t) = Tools::in_dir(&dir) {
+                    if let Some(t) = found {
                         self.saved.ffmpeg_dir = Some(dir);
-                        self.saved.save();
+                        save_settings_async(self.saved.clone());
                         self.finish = FinishState::None;
                         self.set_tools(ctx, t);
                     } else {
@@ -443,6 +630,28 @@ impl App {
                 }
                 UiMsg::DialogClosed => {
                     self.dialog_open = false;
+                }
+            }
+        }
+    }
+
+    fn maybe_auto_run(&mut self, ctx: &egui::Context) {
+        if self.auto_run.is_none()
+            || self.job.is_some()
+            || self.probing > 0
+            || self.tools_locating
+            || self.caps_loading
+            || self.takes.is_empty()
+            || self.plan.is_none()
+        {
+            return;
+        }
+        if let Some(run) = self.auto_run.take() {
+            match run {
+                AutoRun::Join(out) => self.start_join(ctx, out),
+                AutoRun::Short(out) => {
+                    self.selected = 0;
+                    self.start_short(ctx, out);
                 }
             }
         }
@@ -493,7 +702,8 @@ impl App {
         std::thread::spawn(move || {
             match rfd::FileDialog::new().pick_folder() {
                 Some(dir) => {
-                    let _ = tx.send(UiMsg::PickedFfmpegDir(dir));
+                    let found = Tools::in_dir(&dir);
+                    let _ = tx.send(UiMsg::PickedFfmpegDir(dir, found));
                 }
                 None => {
                     let _ = tx.send(UiMsg::DialogClosed);
@@ -504,21 +714,23 @@ impl App {
     }
 
     fn open_join_save_dialog(&mut self, ctx: &egui::Context) {
-        if self.dialog_open || self.job.is_some() || self.takes.is_empty() {
+        if self.dialog_open || self.job.is_some() {
             return;
         }
+        let Some(first) = self.takes.first() else {
+            return;
+        };
         self.dialog_open = true;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        let dir = self.takes[0]
-            .clip
-            .path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok());
+        let first_path = first.clip.path.clone();
         let default_name = self.lang.t("birlesik.mp4", "joined.mp4").to_string();
         std::thread::spawn(move || {
+            let dir = first_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok());
             let mut d = rfd::FileDialog::new()
                 .add_filter("MP4", &["mp4"])
                 .set_file_name(&default_name);
@@ -538,22 +750,29 @@ impl App {
     }
 
     fn open_short_save_dialog(&mut self, ctx: &egui::Context) {
-        if self.dialog_open || self.job.is_some() || self.selected >= self.takes.len() {
+        if self.dialog_open || self.job.is_some() {
             return;
         }
+        let Some(take) = self.takes.get(self.selected) else {
+            return;
+        };
         self.dialog_open = true;
         let tx = self.tx.clone();
         let ctx = ctx.clone();
-        let clip_path = self.takes[self.selected].clip.path.clone();
-        let dir = clip_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(Path::to_path_buf)
-            .or_else(|| std::env::current_dir().ok());
-        let stem = clip_path.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
+        let clip_path = take.clip.path.clone();
+        let stem = clip_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "video".into());
         let suffix = self.lang.t("dikey", "short");
         let default_name = format!("{stem}_{suffix}.mp4");
         std::thread::spawn(move || {
+            let dir = clip_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok());
             let mut d = rfd::FileDialog::new()
                 .add_filter("MP4", &["mp4"])
                 .set_file_name(&default_name);
@@ -579,6 +798,15 @@ impl App {
             return;
         };
         let takes = self.takes.clone();
+        let all_untrimmed_copy = p.items.iter().zip(&takes).all(|(it, tk)| {
+            it.copy
+                && !tk.trimmed_start()
+                && !tk.trimmed_end()
+                && tk.clip.preroll == 0
+                && !tk.clip.overhang()
+        }) && takes.windows(2).all(|w| w[0].clip.extradata == w[1].clip.extradata);
+        let hevc_note = p.target.codec == Codec::Hevc && !all_untrimmed_copy;
+
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
         let tx = self.tx.clone();
@@ -590,10 +818,16 @@ impl App {
                 let _ = tx.send(UiMsg::JobEvent(ev));
                 ctx.request_repaint();
             };
+            // On Windows std::fs::rename does not overwrite an existing destination; remove it
+            // beforehand unless it is one of the input clips.
+            if out.exists() && !takes.iter().any(|k| is_same_file(&k.clip.path, &out)) {
+                let _ = std::fs::remove_file(&out);
+            }
             engine::join(&tools, &caps, &takes, &p, &out, &stop_bg, &send);
         });
         self.job = Some(RunningJob {
             is_short: false,
+            hevc_note,
             stop,
             handle: Some(handle),
             done: 0.0,
@@ -623,10 +857,14 @@ impl App {
                 let _ = tx.send(UiMsg::JobEvent(ev));
                 ctx.request_repaint();
             };
+            if out.exists() && !is_same_file(&take.clip.path, &out) {
+                let _ = std::fs::remove_file(&out);
+            }
             shorts::export(&tools, &caps, &take, pos, &out, &stop_bg, &send);
         });
         self.job = Some(RunningJob {
             is_short: true,
+            hevc_note: false,
             stop,
             handle: Some(handle),
             done: 0.0,
@@ -676,13 +914,18 @@ impl App {
             dirty = true;
         }
         if del && !running {
-            remove_take(&mut self.takes, self.selected, &mut self.selected, &mut self.options.reference);
+            remove_take(
+                &mut self.takes,
+                self.selected,
+                &mut self.selected,
+                &mut self.options.reference,
+            );
             self.playhead = self.takes.get(self.selected).map_or(0.0, |t| t.cut_in);
             dirty = true;
         }
         if dirty {
             self.finish = FinishState::None;
-            self.recompute_plan();
+            self.recompute_plan(ctx);
         }
     }
 
@@ -716,6 +959,9 @@ impl App {
     }
 
     fn handle_shot(&mut self, ctx: &egui::Context) {
+        if self.shot.is_none() {
+            return;
+        }
         // Check for screenshot result event.
         let shot_image = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
@@ -723,36 +969,83 @@ impl App {
                 _ => None,
             })
         });
-        if let (Some(img), Some(st)) = (shot_image, &self.shot) {
-            write_ppm(&st.path, &img);
-            ctx.send_viewport_cmd(ViewportCommand::Close);
+        if let (Some(img), Some(st)) = (shot_image, &mut self.shot) {
+            if !st.captured {
+                st.captured = true;
+                write_ppm(&st.path, &img);
+                if let Some(j) = &self.job {
+                    j.stop.store(true, Relaxed);
+                    self.closing_since = Some(Instant::now());
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
             return;
         }
 
-        let busy = self.probing > 0
+        let loading = self.tools_locating
+            || self.probing > 0
             || self.caps_loading
+            || self.free_loading
             || self.frames.as_ref().is_some_and(FrameCache::is_busy);
-        if let Some(st) = &mut self.shot {
-            if st.requested {
-                ctx.request_repaint_after(Duration::from_millis(50));
-                return;
-            }
-            if busy {
-                st.idle_since = None;
-                st.frames_after_ready = 0;
-                ctx.request_repaint_after(Duration::from_millis(100));
-            } else {
-                st.frames_after_ready += 1;
-                if st.frames_after_ready >= 2 {
-                    let since = *st.idle_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_millis(1500) {
-                        st.requested = true;
-                        ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
-                    } else {
-                        ctx.request_repaint_after(Duration::from_millis(100));
-                    }
+        let job_done = self.job.as_ref().map(|j| j.done);
+        let finished = !matches!(self.finish, FinishState::None);
+        let waiting_for_auto = self.auto_run.is_some();
+
+        let Some(st) = &mut self.shot else { return };
+        if st.captured {
+            return;
+        }
+        if st.requested {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+
+        match st.trigger {
+            ShotTrigger::Idle => {
+                if loading {
+                    st.timer_since = None;
+                    st.frames_after_ready = 0;
+                    ctx.request_repaint_after(Duration::from_millis(100));
                 } else {
-                    ctx.request_repaint();
+                    st.frames_after_ready += 1;
+                    if st.frames_after_ready >= 2 {
+                        let since = *st.timer_since.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(1500) {
+                            st.requested = true;
+                            ctx.send_viewport_cmd(ViewportCommand::Screenshot(
+                                egui::UserData::default(),
+                            ));
+                        } else {
+                            ctx.request_repaint_after(Duration::from_millis(100));
+                        }
+                    } else {
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            ShotTrigger::Progress(frac) => {
+                if waiting_for_auto || loading {
+                    return;
+                }
+                let reached = job_done.is_some_and(|d| d >= frac) || finished;
+                if reached {
+                    st.requested = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+                }
+            }
+            ShotTrigger::Done => {
+                if !finished || waiting_for_auto {
+                    st.timer_since = None;
+                    return;
+                }
+                let since = *st.timer_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(2) {
+                    st.requested = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(100));
                 }
             }
         }
@@ -779,7 +1072,7 @@ impl App {
                         if plain_text_button(ui, lang_label, false).clicked() {
                             self.lang = self.lang.toggle();
                             self.saved.lang = Some(self.lang);
-                            self.saved.save();
+                            save_settings_async(self.saved.clone());
                         }
                         ui.add_space(6.0);
                         let settings_open = self.right_panel == RightPanel::Settings;
@@ -830,7 +1123,6 @@ impl App {
                 };
 
                 ui.horizontal_centered(|ui| {
-                    // Right-aligned action button(s).
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if self.job.is_some() {
                             if tape_button(ui, self.lang.t("Durdur", "Stop"), true, false).clicked()
@@ -863,7 +1155,6 @@ impl App {
                             }
                         }
 
-                        // Left-aligned status text in remaining width.
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                             if let Some(j) = &self.job {
                                 let msg = if let Some(frac) = j.checking {
@@ -872,13 +1163,22 @@ impl App {
                                     let total = if j.is_short { 1 } else { self.takes.len() };
                                     progress_sentence(self.lang, j.done, j.left, j.take, total)
                                 };
-                                ui.add(egui::Label::new(RichText::new(msg).size(13.0).color(INK)).wrap());
+                                ui.add(
+                                    egui::Label::new(RichText::new(msg).size(13.0).color(INK))
+                                        .wrap(),
+                                );
                             } else {
                                 let main_msg: Option<(String, Color32)> = match &self.finish {
                                     FinishState::Failed(err) => Some((err.clone(), RED)),
-                                    FinishState::Done { report, is_short } => {
-                                        let msg = done_sentence(self.lang, report, *is_short);
-                                        let col = if *is_short || report.clean() { INK } else { RED };
+                                    FinishState::Done { report, is_short, hevc_note } => {
+                                        let msg = done_sentence(
+                                            self.lang,
+                                            report,
+                                            *is_short,
+                                            *hevc_note,
+                                        );
+                                        let col =
+                                            if *is_short || report.clean() { INK } else { RED };
                                         Some((msg, col))
                                     }
                                     FinishState::None => {
@@ -901,14 +1201,34 @@ impl App {
                                     let unread = unreadable_sentence(self.lang, &self.unreadable);
                                     if let Some((text, col)) = main_msg {
                                         ui.vertical(|ui| {
-                                            ui.add(egui::Label::new(RichText::new(text).size(13.0).color(col)).wrap());
-                                            ui.add(egui::Label::new(RichText::new(unread).size(11.0).color(RED)).wrap());
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(text).size(13.0).color(col),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(unread).size(11.0).color(RED),
+                                                )
+                                                .wrap(),
+                                            );
                                         });
                                     } else {
-                                        ui.add(egui::Label::new(RichText::new(unread).size(13.0).color(RED)).wrap());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(unread).size(13.0).color(RED),
+                                            )
+                                            .wrap(),
+                                        );
                                     }
                                 } else if let Some((text, col)) = main_msg {
-                                    ui.add(egui::Label::new(RichText::new(text).size(13.0).color(col)).wrap());
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(text).size(13.0).color(col),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
                             }
                         });
@@ -959,7 +1279,8 @@ impl App {
                                 .size(11.0)
                                 .color(INK2),
                         );
-                        let (swatch, _) = ui.allocate_exact_size(Vec2::new(18.0, 8.0), Sense::hover());
+                        let (swatch, _) =
+                            ui.allocate_exact_size(Vec2::new(18.0, 8.0), Sense::hover());
                         ui.painter().rect_filled(swatch, CornerRadius::ZERO, TAPE);
                         draw_hatch(ui.painter(), swatch, 4.5, INK);
                         ui.painter().rect_stroke(
@@ -978,7 +1299,6 @@ impl App {
                 let widths = compute_strip_widths(&lengths, avail_w, MIN_STRIP_W, STRIP_GAP);
                 let total_w: f32 = widths.iter().sum::<f32>()
                     + STRIP_GAP * self.takes.len().saturating_sub(1) as f32;
-                let strip_h = 114.0;
                 let running = self.job.is_some();
 
                 let mut clicked_idx: Option<usize> = None;
@@ -989,7 +1309,7 @@ impl App {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         let (canvas, _) = ui.allocate_exact_size(
-                            Vec2::new(total_w.max(avail_w), strip_h),
+                            Vec2::new(total_w.max(avail_w), STRIP_H),
                             Sense::hover(),
                         );
 
@@ -998,13 +1318,13 @@ impl App {
                         for &w in &widths {
                             clip_rects.push(Rect::from_min_size(
                                 Pos2::new(x, canvas.top()),
-                                Vec2::new(w, strip_h),
+                                Vec2::new(w, STRIP_H),
                             ));
                             x += w + STRIP_GAP;
                         }
 
-                        // Draw each clip strip.
                         for (i, rect) in clip_rects.iter().copied().enumerate() {
+                            let Some(take) = self.takes.get(i) else { continue };
                             let id = ui.id().with(("strip_clip", i));
                             let resp = ui.interact(rect, id, Sense::click_and_drag());
                             if resp.clicked() {
@@ -1014,7 +1334,6 @@ impl App {
                                 self.dragging_clip = Some(i);
                             }
 
-                            let take = &self.takes[i];
                             let is_copy = self
                                 .plan
                                 .as_ref()
@@ -1024,10 +1343,8 @@ impl App {
 
                             // Tape header (22 px)
                             let tape_h = 22.0;
-                            let tape_rect = Rect::from_min_size(
-                                rect.min,
-                                Vec2::new(rect.width(), tape_h),
-                            );
+                            let tape_rect =
+                                Rect::from_min_size(rect.min, Vec2::new(rect.width(), tape_h));
                             ui.painter().rect_filled(tape_rect, CornerRadius::ZERO, TAPE);
                             ui.painter().hline(
                                 tape_rect.x_range(),
@@ -1052,7 +1369,10 @@ impl App {
                             let label_text = format!("{}  {}", i + 1, take.clip.name());
                             let name_clip = Rect::from_min_max(
                                 Pos2::new(tape_rect.left() + 5.0, tape_rect.top()),
-                                Pos2::new(name_right.max(tape_rect.left() + 12.0), tape_rect.bottom()),
+                                Pos2::new(
+                                    name_right.max(tape_rect.left() + 12.0),
+                                    tape_rect.bottom(),
+                                ),
                             );
                             ui.painter().with_clip_rect(name_clip).text(
                                 Pos2::new(tape_rect.left() + 5.0, tape_rect.center().y),
@@ -1088,16 +1408,20 @@ impl App {
                                     let t = take.cut_in
                                         + ((k as f64 + 0.5) / tile_count as f64) * take.len();
                                     let tile = Rect::from_min_size(
-                                        Pos2::new(film_rect.left() + k as f32 * tile_w, film_rect.top()),
+                                        Pos2::new(
+                                            film_rect.left() + k as f32 * tile_w,
+                                            film_rect.top(),
+                                        ),
                                         Vec2::new(tile_w, film_rect.height()),
                                     );
-                                    if let Some((tid, size)) = fc.get_thumb(&take.clip, t, thumb_h) {
+                                    if let Some((tid, size)) = fc.get_thumb(&take.clip, t, thumb_h)
+                                    {
                                         draw_cover_image(ui.painter(), tid, size, tile);
                                     }
                                 }
                             }
 
-                            // 5–6 px diagonal ink hatch band along bottom edge for re-encoded clips
+                            // 6 px diagonal ink hatch band along bottom edge for re-encoded clips
                             if !is_copy {
                                 let band = Rect::from_min_max(
                                     Pos2::new(rect.left(), rect.bottom() - hatch_h),
@@ -1112,7 +1436,6 @@ impl App {
                                 );
                             }
 
-                            // Selection / normal border
                             let border_stroke = if self.dragging_clip == Some(i) {
                                 stroke(2.0, RED)
                             } else if is_selected {
@@ -1130,41 +1453,39 @@ impl App {
                             // Red tick in the 1.5 px gap at every join
                             if i + 1 < clip_rects.len() {
                                 let gx = rect.right() + STRIP_GAP * 0.5;
-                                ui.painter().vline(
-                                    gx,
-                                    rect.y_range(),
-                                    stroke(1.5, RED),
-                                );
+                                ui.painter().vline(gx, rect.y_range(), stroke(1.5, RED));
                             }
                         }
 
                         // Drag reorder insertion mark
                         if let Some(from) = self.dragging_clip {
-                            if let Some(ptr) = ui.ctx().pointer_interact_pos() {
-                                let mut slot = clip_rects.len();
-                                for (i, r) in clip_rects.iter().enumerate() {
-                                    if ptr.x < r.center().x {
-                                        slot = i;
-                                        break;
+                            if !clip_rects.is_empty() {
+                                if let Some(ptr) = ui.ctx().pointer_interact_pos() {
+                                    let mut slot = clip_rects.len();
+                                    for (i, r) in clip_rects.iter().enumerate() {
+                                        if ptr.x < r.center().x {
+                                            slot = i;
+                                            break;
+                                        }
                                     }
+                                    let mark_x = if slot == 0 {
+                                        clip_rects[0].left()
+                                    } else if slot >= clip_rects.len() {
+                                        clip_rects[clip_rects.len() - 1].right()
+                                    } else {
+                                        clip_rects[slot - 1].right() + STRIP_GAP * 0.5
+                                    };
+                                    ui.painter().vline(
+                                        mark_x,
+                                        (canvas.top() - 2.0)..=(canvas.bottom() + 2.0),
+                                        stroke(2.5, RED),
+                                    );
+                                    if !ui.ctx().input(|i| i.pointer.primary_down()) {
+                                        drop_move = Some((from, slot));
+                                    }
+                                } else if !ui.ctx().input(|i| i.pointer.primary_down()) {
+                                    self.dragging_clip = None;
                                 }
-                                let mark_x = if slot == 0 {
-                                    clip_rects[0].left()
-                                } else if slot >= clip_rects.len() {
-                                    clip_rects[clip_rects.len() - 1].right()
-                                } else {
-                                    clip_rects[slot - 1].right() + STRIP_GAP * 0.5
-                                };
-                                ui.painter().vline(
-                                    mark_x,
-                                    (canvas.top() - 2.0)..=(canvas.bottom() + 2.0),
-                                    stroke(2.5, RED),
-                                );
-                                if !ui.ctx().input(|i| i.pointer.primary_down()) {
-                                    drop_move = Some((from, slot));
-                                }
-                            } else if !ui.ctx().input(|i| i.pointer.primary_down()) {
-                                self.dragging_clip = None;
                             }
                         }
 
@@ -1172,11 +1493,7 @@ impl App {
                         if let Some(j) = &self.job {
                             if !j.is_short && !clip_rects.is_empty() {
                                 let px = time_to_strip_x(&self.takes, &clip_rects, j.at);
-                                ui.painter().vline(
-                                    px,
-                                    canvas.y_range(),
-                                    stroke(2.0, RED),
-                                );
+                                ui.painter().vline(px, canvas.y_range(), stroke(2.0, RED));
                                 let tc = fmt_hms(j.at);
                                 let galley = ui.painter().layout_no_wrap(
                                     tc,
@@ -1185,8 +1502,10 @@ impl App {
                                 );
                                 let tag_w = galley.size().x + 8.0;
                                 let tag_h = galley.size().y + 4.0;
-                                let tag_x = (px - tag_w * 0.5)
-                                    .clamp(canvas.left(), (canvas.right() - tag_w).max(canvas.left()));
+                                let tag_x = (px - tag_w * 0.5).clamp(
+                                    canvas.left(),
+                                    (canvas.right() - tag_w).max(canvas.left()),
+                                );
                                 let tag_rect = Rect::from_min_size(
                                     Pos2::new(tag_x, canvas.top()),
                                     Vec2::new(tag_w, tag_h),
@@ -1203,8 +1522,10 @@ impl App {
 
                 if let Some(idx) = clicked_idx {
                     if self.selected != idx {
-                        self.selected = idx;
-                        self.playhead = self.takes[idx].cut_in;
+                        if let Some(t) = self.takes.get(idx) {
+                            self.selected = idx;
+                            self.playhead = t.cut_in;
+                        }
                     }
                 }
                 if let Some((from, slot)) = drop_move {
@@ -1217,19 +1538,24 @@ impl App {
                         &mut self.options.reference,
                     ) {
                         self.finish = FinishState::None;
-                        self.recompute_plan();
+                        self.recompute_plan(ctx);
                     }
                 }
             });
     }
 
-    fn ui_center(&mut self, ctx: &egui::Context) {
+    fn ui_center(&mut self, ctx: &egui::Context, hovering_files: bool) {
+        if self.tools_locating {
+            let frame = egui::Frame::NONE.fill(WELL).inner_margin(Margin::ZERO);
+            egui::CentralPanel::default().frame(frame).show(ctx, |_| {});
+            return;
+        }
         if self.tools.is_none() {
             self.ui_ffmpeg_missing(ctx);
             return;
         }
         if self.takes.is_empty() && self.right_panel != RightPanel::Settings {
-            self.ui_empty_well(ctx);
+            self.ui_empty_well(ctx, hovering_files);
             return;
         }
 
@@ -1245,9 +1571,9 @@ impl App {
             ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
                 if self.takes.is_empty() {
                     ui.painter().rect_filled(left_rect, CornerRadius::ZERO, WELL);
-                    self.draw_empty_prompt(ui, left_rect);
+                    self.draw_empty_well_content(ui, left_rect, hovering_files);
                 } else {
-                    self.ui_monitor(ui);
+                    self.ui_monitor(ui, ctx);
                 }
             });
 
@@ -1260,7 +1586,7 @@ impl App {
                             .id_salt("right_panel_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| match self.right_panel {
-                                RightPanel::Sheet => self.ui_sheet(ui),
+                                RightPanel::Sheet => self.ui_sheet(ui, ctx),
                                 RightPanel::Settings => self.ui_settings(ui, ctx),
                                 RightPanel::Short => self.ui_short_panel(ui, ctx),
                             });
@@ -1320,45 +1646,83 @@ impl App {
         });
     }
 
-    fn ui_empty_well(&mut self, ctx: &egui::Context) {
+    fn ui_empty_well(&mut self, ctx: &egui::Context, hovering_files: bool) {
         let frame = egui::Frame::NONE.fill(WELL).inner_margin(Margin::ZERO);
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             let rect = ui.max_rect();
-            self.draw_empty_prompt(ui, rect);
+            self.draw_empty_well_content(ui, rect, hovering_files);
         });
     }
 
-    fn draw_empty_prompt(&mut self, ui: &mut egui::Ui, rect: Rect) {
-        let top_pad = (rect.height() * 0.34).clamp(40.0, 180.0);
+    fn draw_empty_well_content(&mut self, ui: &mut egui::Ui, rect: Rect, hovering_files: bool) {
+        let pad_x = 12.0;
+        let bottom_pad = 12.0;
+        let lane_rect = Rect::from_min_max(
+            Pos2::new(rect.left() + pad_x, (rect.bottom() - bottom_pad - STRIP_H).max(rect.top() + 120.0)),
+            Pos2::new(rect.right() - pad_x, rect.bottom() - bottom_pad),
+        );
+
+        // Prompt directly above the empty film lane, left aligned with the lane.
+        let prompt_bottom = lane_rect.top() - 22.0;
+        let prompt_h = 80.0;
+        let prompt_rect = Rect::from_min_max(
+            Pos2::new(lane_rect.left(), (prompt_bottom - prompt_h).max(rect.top() + 16.0)),
+            Pos2::new(lane_rect.right(), prompt_bottom),
+        );
         let ctx = ui.ctx().clone();
-        egui::Frame::NONE
-            .inner_margin(Margin { left: 56, right: 32, top: 0, bottom: 24 })
-            .show(ui, |ui| {
-                ui.add_space(top_pad);
-                ui.label(
-                    RichText::new(self.lang.t("Videoları buraya bırak", "Drop videos here"))
-                        .size(28.0)
-                        .color(INK),
+        ui.scope_builder(egui::UiBuilder::new().max_rect(prompt_rect), |ui| {
+            ui.label(
+                RichText::new(self.lang.t("Videoları buraya bırak", "Drop videos here"))
+                    .size(28.0)
+                    .color(INK),
+            );
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let btn_h = 26.0;
+                let or_text = self.lang.t("ya da", "or");
+                let galley = ui.painter().layout_no_wrap(
+                    or_text.to_string(),
+                    FontId::proportional(13.0),
+                    INK2,
                 );
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(self.lang.t("ya da", "or")).size(13.0).color(INK2));
-                    ui.add_space(4.0);
-                    if tape_button(
-                        ui,
-                        self.lang.t("Dosya seç", "Choose files"),
-                        !self.dialog_open,
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.open_add_files_dialog(&ctx);
-                    }
-                });
+                let (or_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(galley.size().x, btn_h), Sense::hover());
+                // Same font size & vertical centring as tape_button keeps both on the exact same baseline.
+                ui.painter().text(
+                    Pos2::new(or_rect.left(), or_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    or_text,
+                    FontId::proportional(13.0),
+                    INK2,
+                );
+                if tape_button(
+                    ui,
+                    self.lang.t("Dosya seç", "Choose files"),
+                    !self.dialog_open,
+                    false,
+                )
+                .clicked()
+                {
+                    self.open_add_files_dialog(&ctx);
+                }
             });
+        });
+
+        // Empty film lane: five empty frames split by ink hairlines, sprocket-free.
+        let p = ui.painter();
+        let frame_w = lane_rect.width() / 5.0;
+        for k in 1..5 {
+            let x = (lane_rect.left() + k as f32 * frame_w).round();
+            p.vline(x, lane_rect.y_range(), stroke(1.0, INK));
+        }
+        let outline = if hovering_files { stroke(2.0, RED) } else { stroke(1.0, INK) };
+        p.rect_stroke(lane_rect, CornerRadius::ZERO, outline, StrokeKind::Inside);
     }
 
-    fn ui_monitor(&mut self, ui: &mut egui::Ui) {
+    fn ui_monitor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(take) = self.takes.get(self.selected).cloned() else {
+            return;
+        };
         let running = self.job.is_some();
         let avail = ui.available_rect_before_wrap();
         let scrub_h = 68.0;
@@ -1366,11 +1730,13 @@ impl App {
 
         let monitor_rect = Rect::from_min_max(
             Pos2::new(avail.left() + pad, avail.top() + pad),
-            Pos2::new(avail.right() - pad, (avail.bottom() - scrub_h - pad).max(avail.top() + 80.0)),
+            Pos2::new(
+                avail.right() - pad,
+                (avail.bottom() - scrub_h - pad).max(avail.top() + 80.0),
+            ),
         );
         ui.painter().rect_filled(monitor_rect, CornerRadius::ZERO, INK);
 
-        let take = self.takes[self.selected].clone();
         let (dw, dh) = take.clip.display();
         let img_rect = fit_rect(monitor_rect, dw, dh);
 
@@ -1396,7 +1762,6 @@ impl App {
                 Pos2::new(img_rect.left() + wx as f32 * sx, img_rect.top() + wy as f32 * sy),
                 Vec2::new(ww as f32 * sx, wh as f32 * sy),
             );
-            // Dim outside crop window
             let p = ui.painter();
             if crop_rect.left() > img_rect.left() {
                 p.rect_filled(
@@ -1452,7 +1817,6 @@ impl App {
             Pos2::new(avail.left() + pad, monitor_rect.bottom() + 6.0),
             Pos2::new(avail.right() - pad, avail.bottom() - 8.0),
         );
-        // Timecode readout row
         let tc_text = fmt_timecode(self.playhead);
         ui.painter().text(
             Pos2::new(scrub_area.left(), scrub_area.top() + 12.0),
@@ -1475,7 +1839,6 @@ impl App {
             INK2,
         );
 
-        // Scrub track bar
         let hit_rect = Rect::from_min_max(
             Pos2::new(scrub_area.left(), scrub_area.top() + 28.0),
             Pos2::new(scrub_area.right(), (scrub_area.top() + 56.0).min(scrub_area.bottom())),
@@ -1486,7 +1849,8 @@ impl App {
         );
         let dur = take.clip.duration.max(0.001);
         let t_to_x = |t: f64| track.left() + ((t / dur).clamp(0.0, 1.0) as f32) * track.width();
-        let x_to_t = |x: f32| (((x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0) as f64) * dur;
+        let x_to_t =
+            |x: f32| (((x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0) as f64) * dur;
 
         let x_in = t_to_x(take.cut_in);
         let x_out = t_to_x(take.cut_out);
@@ -1510,20 +1874,21 @@ impl App {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let t = x_to_t(pos.x);
                 let min_len = take.clip.fps.step().max(0.1);
-                let cur = &mut self.takes[self.selected];
-                match self.scrub_drag {
-                    ScrubDrag::Playhead => self.playhead = t,
-                    ScrubDrag::CutIn => {
-                        cur.cut_in = t.clamp(0.0, (cur.cut_out - min_len).max(0.0));
-                        self.playhead = cur.cut_in;
-                        plan_dirty = true;
+                if let Some(cur) = self.takes.get_mut(self.selected) {
+                    match self.scrub_drag {
+                        ScrubDrag::Playhead => self.playhead = t,
+                        ScrubDrag::CutIn => {
+                            cur.cut_in = t.clamp(0.0, (cur.cut_out - min_len).max(0.0));
+                            self.playhead = cur.cut_in;
+                            plan_dirty = true;
+                        }
+                        ScrubDrag::CutOut => {
+                            cur.cut_out = t.clamp((cur.cut_in + min_len).min(dur), dur);
+                            self.playhead = cur.cut_out;
+                            plan_dirty = true;
+                        }
+                        ScrubDrag::None => {}
                     }
-                    ScrubDrag::CutOut => {
-                        cur.cut_out = t.clamp((cur.cut_in + min_len).min(dur), dur);
-                        self.playhead = cur.cut_out;
-                        plan_dirty = true;
-                    }
-                    ScrubDrag::None => {}
                 }
             }
         }
@@ -1532,41 +1897,27 @@ impl App {
         }
         if plan_dirty {
             self.finish = FinishState::None;
-            self.recompute_plan();
+            self.recompute_plan(ctx);
         }
 
-        // Paint scrub track (re-read updated cut points)
-        let cur = &self.takes[self.selected];
+        let Some(cur) = self.takes.get(self.selected) else { return };
         let x_in = t_to_x(cur.cut_in);
         let x_out = t_to_x(cur.cut_out);
         let x_play = t_to_x(self.playhead);
 
         let p = ui.painter();
         p.rect_filled(track, CornerRadius::ZERO, WELL);
-        let active_rect = Rect::from_min_max(
-            Pos2::new(x_in, track.top()),
-            Pos2::new(x_out, track.bottom()),
-        );
+        let active_rect =
+            Rect::from_min_max(Pos2::new(x_in, track.top()), Pos2::new(x_out, track.bottom()));
         p.rect_filled(active_rect, CornerRadius::ZERO, TAPE);
         if x_in > track.left() + 0.5 {
-            draw_hatch(
-                p,
-                Rect::from_min_max(track.min, Pos2::new(x_in, track.bottom())),
-                5.0,
-                INK,
-            );
+            draw_hatch(p, Rect::from_min_max(track.min, Pos2::new(x_in, track.bottom())), 5.0, INK);
         }
         if x_out < track.right() - 0.5 {
-            draw_hatch(
-                p,
-                Rect::from_min_max(Pos2::new(x_out, track.top()), track.max),
-                5.0,
-                INK,
-            );
+            draw_hatch(p, Rect::from_min_max(Pos2::new(x_out, track.top()), track.max), 5.0, INK);
         }
         p.rect_stroke(track, CornerRadius::ZERO, stroke(1.0, INK), StrokeKind::Inside);
 
-        // Red cut-in bracket `[` and cut-out bracket `]`
         let cut_top = track.top() - 4.0;
         let cut_bot = track.bottom() + 4.0;
         p.vline(x_in, cut_top..=cut_bot, stroke(2.0, RED));
@@ -1577,7 +1928,6 @@ impl App {
         p.hline((x_out - 5.0)..=x_out, cut_top, stroke(2.0, RED));
         p.hline((x_out - 5.0)..=x_out, cut_bot, stroke(2.0, RED));
 
-        // Thin red playhead
         p.vline(x_play, (track.top() - 5.0)..=(track.bottom() + 3.0), stroke(1.5, RED));
         p.add(egui::Shape::convex_polygon(
             vec![
@@ -1590,7 +1940,7 @@ impl App {
         ));
     }
 
-    fn ui_sheet(&mut self, ui: &mut egui::Ui) {
+    fn ui_sheet(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let Some(take) = self.takes.get(self.selected).cloned() else {
             return;
         };
@@ -1614,7 +1964,7 @@ impl App {
         if let Some(p) = &self.plan {
             if let Some(item) = p.items.get(self.selected) {
                 let sentence = why_sentence(self.lang, clip, &p.target, item);
-                ui.label(RichText::new(sentence).size(13.0).color(INK));
+                ui.add(egui::Label::new(RichText::new(sentence).size(13.0).color(INK)).wrap());
             }
             if p.reference == self.selected && self.takes.len() > 1 {
                 ui.add_space(2.0);
@@ -1637,14 +1987,16 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if tape_button(ui, self.lang.t("Başı buradan", "Start here"), !running, false).clicked()
             {
-                let cur = &mut self.takes[self.selected];
-                cur.cut_in = self.playhead.clamp(0.0, (cur.cut_out - min_len).max(0.0));
-                plan_dirty = true;
+                if let Some(cur) = self.takes.get_mut(self.selected) {
+                    cur.cut_in = self.playhead.clamp(0.0, (cur.cut_out - min_len).max(0.0));
+                    plan_dirty = true;
+                }
             }
             if tape_button(ui, self.lang.t("Sonu burada", "End here"), !running, false).clicked() {
-                let cur = &mut self.takes[self.selected];
-                cur.cut_out = self.playhead.clamp((cur.cut_in + min_len).min(dur), dur);
-                plan_dirty = true;
+                if let Some(cur) = self.takes.get_mut(self.selected) {
+                    cur.cut_out = self.playhead.clamp((cur.cut_in + min_len).min(dur), dur);
+                    plan_dirty = true;
+                }
             }
             if tape_button(
                 ui,
@@ -1654,10 +2006,11 @@ impl App {
             )
             .clicked()
             {
-                let cur = &mut self.takes[self.selected];
-                cur.cut_in = 0.0;
-                cur.cut_out = dur;
-                plan_dirty = true;
+                if let Some(cur) = self.takes.get_mut(self.selected) {
+                    cur.cut_in = 0.0;
+                    cur.cut_out = dur;
+                    plan_dirty = true;
+                }
             }
         });
 
@@ -1688,7 +2041,7 @@ impl App {
 
         if plan_dirty {
             self.finish = FinishState::None;
-            self.recompute_plan();
+            self.recompute_plan(ctx);
         }
     }
 
@@ -1711,118 +2064,107 @@ impl App {
         ui.add_space(6.0);
 
         let mut plan_dirty = false;
-        ui.add_enabled_ui(!running, |ui| {
-            if ui
-                .radio_value(
-                    &mut self.options.mode,
-                    Mode::Keep,
-                    self.lang.t("Mevcut formatı koru", "Keep original format"),
-                )
-                .changed()
-            {
-                plan_dirty = true;
-            }
-            ui.label(
-                RichText::new(self.lang.t(
-                    "Hedefe uyan klipler yeniden kodlanmadan kopyalanır.",
-                    "Clips matching the target are copied without re-encoding.",
-                ))
-                .size(11.0)
-                .color(INK2),
-            );
+        let lang = self.lang;
+        sheet_row_ui(ui, lang.t("Biçim", "Mode"), |ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                if ui
+                    .radio_value(
+                        &mut self.options.mode,
+                        Mode::Keep,
+                        lang.t("Kaliteyi koru", "Keep the quality"),
+                    )
+                    .changed()
+                {
+                    plan_dirty = true;
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(lang.t(
+                            "Uyan klipler yeniden sıkıştırılmadan kopyalanır, yalnızca kalanlar çevrilir.",
+                            "Matching clips are copied untouched, only the others are converted.",
+                        ))
+                        .size(11.0)
+                        .color(INK2),
+                    )
+                    .wrap(),
+                );
 
-            ui.add_space(8.0);
-            if ui
-                .radio_value(
-                    &mut self.options.mode,
-                    Mode::Everywhere,
-                    self.lang.t("Her yerde oynatılsın", "Play everywhere"),
-                )
-                .changed()
-            {
-                plan_dirty = true;
-            }
-            ui.label(
-                RichText::new(self.lang.t(
-                    "Tüm klipler H.264 SDR olarak yeniden kodlanır.",
-                    "All clips are re-encoded to H.264 SDR.",
-                ))
-                .size(11.0)
-                .color(INK2),
-            );
-
-            ui.add_space(10.0);
-            hairline(ui);
-            ui.add_space(8.0);
-
-            if ui
-                .checkbox(
-                    &mut self.options.force_steady,
-                    self.lang.t(
-                        "Kare aralığı düzensiz olanları da çevir",
-                        "Also re-encode clips with uneven frame spacing",
-                    ),
-                )
-                .changed()
-            {
-                plan_dirty = true;
-            }
+                ui.add_space(8.0);
+                if ui
+                    .radio_value(
+                        &mut self.options.mode,
+                        Mode::Everywhere,
+                        lang.t("Her yerde açılsın", "Plays everywhere"),
+                    )
+                    .changed()
+                {
+                    plan_dirty = true;
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(lang.t(
+                            "Hepsi H.264 SDR olarak çevrilir. iPhone ve televizyonda da açılır, daha uzun sürer.",
+                            "Everything becomes H.264 SDR. Also plays on iPhones and TVs, takes longer.",
+                        ))
+                        .size(11.0)
+                        .color(INK2),
+                    )
+                    .wrap(),
+                );
+            });
         });
 
-        ui.add_space(10.0);
-        hairline(ui);
-        ui.add_space(8.0);
+        sheet_row_ui(ui, lang.t("Kare hızı", "Frame rate"), |ui| {
+            ui.add_enabled_ui(!running, |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.options.force_steady,
+                        lang.t(
+                            "Kare aralığı düzensiz olanları da çevir",
+                            "Also re-encode clips with uneven frame spacing",
+                        ),
+                    )
+                    .changed()
+                {
+                    plan_dirty = true;
+                }
+            });
+        });
 
-        ui.label(RichText::new(self.lang.t("FFmpeg klasörü", "FFmpeg folder")).size(11.0).color(INK2));
         let ff_path = self
             .tools
             .as_ref()
             .and_then(|t| t.ffmpeg.parent())
             .map(|p| p.display().to_string())
-            .unwrap_or_else(|| self.lang.t("Bulunamadı", "Not found").to_string());
-        ui.label(RichText::new(ff_path).size(12.0).color(INK));
-        ui.add_space(4.0);
-        if tape_button(
-            ui,
-            self.lang.t("Değiştir", "Change"),
-            !running && !self.dialog_open,
-            false,
-        )
-        .clicked()
-        {
+            .unwrap_or_else(|| lang.t("Bulunamadı", "Not found").to_string());
+        let mut pick_ffmpeg = false;
+        sheet_row_ui(ui, "FFmpeg", |ui| {
+            ui.add(egui::Label::new(RichText::new(ff_path).size(12.0).color(INK)).wrap());
+            ui.add_space(4.0);
+            if tape_button(
+                ui,
+                lang.t("Değiştir", "Change"),
+                !running && !self.dialog_open,
+                false,
+            )
+            .clicked()
+            {
+                pick_ffmpeg = true;
+            }
+        });
+        if pick_ffmpeg {
             self.open_ffmpeg_dir_dialog(ctx);
         }
 
-        if let Some(caps) = &self.caps {
-            ui.add_space(10.0);
-            hairline(ui);
-            ui.add_space(6.0);
-            let enc = |e: Encoder| match e {
-                Encoder::Nvenc => "NVENC",
-                Encoder::Qsv => "QSV",
-                Encoder::Amf => "AMF",
-                Encoder::Software => "CPU",
-            };
-            let pl = if caps.placebo {
-                self.lang.t("evet", "yes")
-            } else {
-                self.lang.t("hayır", "no")
-            };
-            ui.label(
-                RichText::new(format!(
-                    "H.264: {}, HEVC: {}, HEVC 10-bit: {}, libplacebo: {pl}",
-                    enc(caps.h264),
-                    enc(caps.hevc),
-                    enc(caps.hevc10),
-                ))
-                .size(11.0)
-                .color(INK2),
-            );
-        }
+        let enc_val = match &self.caps {
+            Some(caps) => encoder_label(lang, caps),
+            None => lang.t("Denetleniyor…", "Checking…"),
+        };
+        sheet_row(ui, lang.t("Kodlayıcı", "Encoder"), enc_val);
 
         if plan_dirty {
             self.finish = FinishState::None;
-            self.recompute_plan();
+            self.recompute_plan(ctx);
         }
     }
 
@@ -1842,6 +2184,7 @@ impl App {
             });
         });
         hairline(ui);
+        ui.add_space(4.0);
 
         let Some(take) = self.takes.get(self.selected).cloned() else {
             return;
@@ -1863,32 +2206,35 @@ impl App {
             ),
         );
 
-        ui.add_space(10.0);
-        ui.label(
-            RichText::new(self.lang.t(
-                "Monitördeki kırmızı çerçeveyi sürükleyerek kadrajı ayarlayın. Klibin kesim noktaları kullanılır.",
-                "Drag the red frame on the monitor to position the crop. Uses the clip's trim points.",
-            ))
-            .size(12.0)
-            .color(INK2),
-        );
-
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(self.lang.t("Konum", "Position")).size(12.0).color(INK2));
-            ui.add(egui::Slider::new(&mut self.short_pos, 0.0..=1.0).show_value(false));
-            ui.label(
-                RichText::new(format!("%{}", (self.short_pos * 100.0).round() as i32))
-                    .size(12.0)
-                    .color(INK),
-            );
+        let lang = self.lang;
+        sheet_row_ui(ui, lang.t("Konum", "Position"), |ui| {
+            ui.horizontal(|ui| {
+                let pct_text = fmt_percent(lang, (self.short_pos * 100.0).round() as u32);
+                let slider_w = (ui.available_width() - 44.0).max(60.0);
+                hairline_slider(ui, &mut self.short_pos, slider_w);
+                ui.label(RichText::new(pct_text).size(12.0).color(INK));
+            });
         });
 
+        ui.add_space(6.0);
+        ui.add(
+            egui::Label::new(
+                RichText::new(lang.t(
+                    "Monitördeki kırmızı çerçeveyi sürükleyerek kadrajı ayarlayın. Klibin kesim noktaları kullanılır.",
+                    "Drag the red frame on the monitor to position the crop. Uses the clip's trim points.",
+                ))
+                .size(12.0)
+                .color(INK2),
+            )
+            .wrap(),
+        );
+
         ui.add_space(14.0);
-        let can_export = !running && !self.dialog_open && self.tools.is_some() && self.caps.is_some();
+        let can_export =
+            !running && !self.dialog_open && self.tools.is_some() && self.caps.is_some();
         if red_button(
             ui,
-            self.lang.t("Dikey videoyu kaydet…", "Save vertical video…"),
+            lang.t("Dikey videoyu kaydet…", "Save vertical video…"),
             can_export,
         )
         .clicked()
@@ -1904,21 +2250,31 @@ impl eframe::App for App {
         if let Some(fc) = &mut self.frames {
             fc.poll(ctx);
         }
+        self.maybe_auto_run(ctx);
         self.handle_close(ctx);
         self.handle_drops(ctx);
         self.handle_keys(ctx);
 
+        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
+
         self.ui_top(ctx);
         self.ui_bottom(ctx);
         self.ui_strip(ctx);
-        self.ui_center(ctx);
+        self.ui_center(ctx, hovering_files);
 
-        // Visual feedback while dragging external files over the window.
-        let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
-        if hovering_files {
+        // When clips are already loaded, show a red drop outline on the window while dragging files.
+        if hovering_files && !self.takes.is_empty() {
             let screen = ctx.screen_rect();
-            ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_outline")))
-                .rect_stroke(screen.shrink(1.0), CornerRadius::ZERO, stroke(2.0, RED), StrokeKind::Inside);
+            ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("drop_outline"),
+            ))
+            .rect_stroke(
+                screen.shrink(1.0),
+                CornerRadius::ZERO,
+                stroke(2.0, RED),
+                StrokeKind::Inside,
+            );
         }
 
         self.handle_shot(ctx);
@@ -1953,13 +2309,7 @@ fn plain_text_button(ui: &mut egui::Ui, text: &str, active: bool) -> Response {
         ui.painter().rect_filled(rect, CornerRadius::ZERO, INK);
     }
     let fg = if active || hovered { TAPE } else { INK };
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        text,
-        FontId::proportional(13.0),
-        fg,
-    );
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(13.0), fg);
     resp
 }
 
@@ -2001,21 +2351,56 @@ fn red_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> Response {
     resp
 }
 
+/// Square hairline slider with a 3 px red tick as handle (no circle).
+fn hairline_slider(ui: &mut egui::Ui, value: &mut f64, width: f32) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(24.0), 20.0), Sense::click_and_drag());
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            *value = (((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0)) as f64;
+        }
+    }
+    let y = rect.center().y.round();
+    let p = ui.painter();
+    p.hline(rect.x_range(), y, stroke(1.0, INK));
+    p.vline(rect.left(), (y - 3.0)..=(y + 3.0), stroke(1.0, INK));
+    p.vline(rect.right(), (y - 3.0)..=(y + 3.0), stroke(1.0, INK));
+
+    let x = rect.left() + ((*value as f32).clamp(0.0, 1.0)) * rect.width();
+    let handle = Rect::from_center_size(Pos2::new(x, y), Vec2::new(3.0, 14.0));
+    p.rect_filled(handle, CornerRadius::ZERO, RED);
+    resp
+}
+
 fn hairline(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
     ui.painter().hline(rect.x_range(), rect.center().y, stroke(1.0, INK));
 }
 
 fn sheet_row(ui: &mut egui::Ui, label: &str, value: &str) {
-    ui.horizontal(|ui| {
+    sheet_row_ui(ui, label, |ui| {
+        ui.add(egui::Label::new(RichText::new(value).size(13.0).color(INK)).wrap());
+    });
+}
+
+fn sheet_row_ui(ui: &mut egui::Ui, label: &str, add_value: impl FnOnce(&mut egui::Ui)) {
+    let total_w = ui.available_width();
+    let val_w = (total_w - LABEL_COL_W - 8.0).max(60.0);
+    ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
-            Vec2::new(68.0, 18.0),
-            Layout::left_to_right(Align::Center),
+            Vec2::new(LABEL_COL_W, 18.0),
+            Layout::left_to_right(Align::Min),
             |ui| {
                 ui.label(RichText::new(label).size(12.0).color(INK2));
             },
         );
-        ui.add(egui::Label::new(RichText::new(value).size(13.0).color(INK)).wrap());
+        ui.allocate_ui_with_layout(
+            Vec2::new(val_w, 18.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_max_width(val_w);
+                add_value(ui);
+            },
+        );
     });
     ui.add_space(2.0);
     hairline(ui);
@@ -2031,10 +2416,7 @@ fn draw_hatch(painter: &egui::Painter, rect: Rect, spacing: f32, color: Color32)
     let s = stroke(1.0, color);
     let mut x = rect.left() - h;
     while x < rect.right() + h {
-        clipped.line_segment(
-            [Pos2::new(x, rect.bottom()), Pos2::new(x + h, rect.top())],
-            s,
-        );
+        clipped.line_segment([Pos2::new(x, rect.bottom()), Pos2::new(x + h, rect.top())], s);
         x += spacing;
     }
 }
@@ -2047,7 +2429,12 @@ fn fit_rect(bounds: Rect, w: u32, h: u32) -> Rect {
     Rect::from_center_size(bounds.center(), Vec2::new(rw, rh))
 }
 
-fn draw_cover_image(painter: &egui::Painter, tid: egui::TextureId, tex_size: [usize; 2], dst: Rect) {
+fn draw_cover_image(
+    painter: &egui::Painter,
+    tid: egui::TextureId,
+    tex_size: [usize; 2],
+    dst: Rect,
+) {
     let tw = tex_size[0].max(1) as f32;
     let th = tex_size[1].max(1) as f32;
     let src_ar = tw / th;
@@ -2121,6 +2508,16 @@ fn time_to_strip_x(takes: &[Take], rects: &[Rect], at: f64) -> f32 {
     rects.last().map_or(0.0, |r| r.right())
 }
 
+fn sort_probed_clips(clips: &mut [(Clip, String)]) {
+    clips.sort_by(|(ca, ta), (cb, tb)| {
+        (ta.is_empty(), ta.as_str(), ca.name().to_lowercase()).cmp(&(
+            tb.is_empty(),
+            tb.as_str(),
+            cb.name().to_lowercase(),
+        ))
+    });
+}
+
 /// Reorder an item from `from` to insertion `slot` (`0..=items.len()`), remapping `selected` and `reference`.
 pub fn reorder_takes<T>(
     items: &mut Vec<T>,
@@ -2173,6 +2570,10 @@ fn remove_take<T>(
         Some(r) if r > idx => Some(r - 1),
         other => other,
     };
+}
+
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn expand_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
@@ -2242,21 +2643,18 @@ mod tests {
         let mut sel = 1; // B
         let mut r = Some(0); // A
 
-        // Moving A (0) to slot 0 or 1 is a no-op.
         assert!(!reorder_takes(&mut items, 0, 0, &mut sel, &mut r));
         assert!(!reorder_takes(&mut items, 0, 1, &mut sel, &mut r));
 
-        // Move A (0) after C (slot 3 -> lands at index 2).
         assert!(reorder_takes(&mut items, 0, 3, &mut sel, &mut r));
         assert_eq!(items, vec!['B', 'C', 'A', 'D']);
-        assert_eq!(sel, 0); // still B
-        assert_eq!(r, Some(2)); // still A
+        assert_eq!(sel, 0);
+        assert_eq!(r, Some(2));
 
-        // Move D (3) before C (slot 1 -> lands at index 1).
         assert!(reorder_takes(&mut items, 3, 1, &mut sel, &mut r));
         assert_eq!(items, vec!['B', 'D', 'C', 'A']);
-        assert_eq!(sel, 0); // still B
-        assert_eq!(r, Some(3)); // still A
+        assert_eq!(sel, 0);
+        assert_eq!(r, Some(3));
     }
 
     #[test]
@@ -2266,8 +2664,15 @@ mod tests {
         assert!((w[0] - 70.0).abs() < 1e-3);
         assert!((w[0] + w[1] + 1.5 - 1000.0).abs() < 1e-2);
 
-        // Many clips exceed avail_w -> each stays at min_w so horizontal scroll activates.
         let many = compute_strip_widths(&[10.0; 20], 800.0, 70.0, 1.5);
         assert!(many.iter().all(|x| (*x - 70.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn icon_dimensions_and_border() {
+        let icon = make_icon();
+        assert_eq!((icon.width, icon.height), (64, 64));
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        assert_eq!(&icon.rgba[0..4], &[INK.r(), INK.g(), INK.b(), 255]);
     }
 }
