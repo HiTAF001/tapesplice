@@ -12,6 +12,9 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    env:
+      # put the C runtime into the program, so it starts on a fresh Windows
+      RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -22,6 +25,9 @@ jobs:
         run: |
           mkdir -p dist
           cp target/release/tapesplice.exe dist/Tapesplice.exe
+          if grep -aiqE 'vcruntime[0-9]+[a-z0-9_]*\.dll|msvcp[0-9]+\.dll' dist/Tapesplice.exe; then
+            echo "needs the Visual C++ runtime"; exit 1
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -31,3 +37,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+          body: |
+            Joins videos from different cameras into one file. Matching clips are copied, only the rest is converted.
+
+            Windows 10/11, 64-bit. Needs FFmpeg: `winget install Gyan.FFmpeg`. The program is not signed, so Windows may warn about an unknown publisher.
+
+            Farklı kameralardan videoları tek dosyada birleştirir. FFmpeg gerekir: `winget install Gyan.FFmpeg`. Program imzalı olmadığı için Windows uyarı verebilir.

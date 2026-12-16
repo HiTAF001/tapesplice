@@ -1,6 +1,6 @@
 [package]
 name = "tapesplice"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Join videos from different cameras into one file, re-encoding only what has to be re-encoded"
 license = "MIT"
