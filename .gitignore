@@ -7,3 +7,4 @@
 *.MP4
 *.MOV
 *.mkv
+/dist

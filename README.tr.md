@@ -36,6 +36,8 @@ ekyeri join -o OUT.mp4 CLIP...
 ekyeri short -o OUT.mp4 --pos 0.5 CLIP
 ```
 
+PowerShell'de komutun sonuna `| Out-Host` ekleyin; böylece terminal işin bitmesini bekler.
+
 `video.mp4@12.5-40` biçimiyle bir klibi kırpabilirsiniz.
 
 Seçenekler:
@@ -86,4 +88,4 @@ tools/selftest.sh EKYERI_EXE WORK_DIR
 
 ## Lisans
 
-MIT lisansı.
+MIT. FFmpeg kendi lisansına sahiptir ve bu programın parçası değildir.

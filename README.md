@@ -36,6 +36,8 @@ ekyeri join -o OUT.mp4 CLIP...
 ekyeri short -o OUT.mp4 --pos 0.5 CLIP
 ```
 
+In PowerShell add `| Out-Host` at the end so the prompt waits for the result.
+
 Trim a clip with `video.mp4@12.5-40`.
 
 Options:
