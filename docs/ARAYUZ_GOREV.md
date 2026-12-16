@@ -1,4 +1,4 @@
-# Task: write the egui window for Ekyeri
+# Task: write the egui window for Tapesplice
 
 Rust 2021, eframe/egui **0.31.1** (glow), no new crates (rfd 0.15 and serde_json are available).
 The engine is finished and tested. Do NOT change engine.rs, plan.rs, probe.rs, ff.rs, shorts.rs, cli.rs.
@@ -19,7 +19,7 @@ Forbidden: dark navy/purple theme, gradients, glow, drop shadows, rounded cards,
 - Text is left aligned, sentence case. Turkish must render correctly (ı ş ğ ç ö ü İ).
 
 ## Layout (default 1180x760, minimum 900x600)
-1. Top line, 34 px: `ekyeri` in ink at the left; at the right plain text buttons: "Dosya ekle", "Ayarlar", language "TR / EN".
+1. Top line, 34 px: `tapesplice` in ink at the left; at the right plain text buttons: "Dosya ekle", "Ayarlar", language "TR / EN".
 2. Monitor (rest of the height): left about 65 %: the frame at the playhead of the selected clip on ink background, letterboxed.
    Under it a scrub line across the clip's whole duration with two red cut marks (in/out) that can be dragged and a thin playhead; outside the cut the line is hatched.
    Keys: Left/Right one frame, Shift+Left/Right one second, I = cut-in here, O = cut-out here, Delete = take clip off the bench.
@@ -46,10 +46,10 @@ HDR clips (clip.color.light != Sdr): when caps.placebo insert the conversion fro
 Two workers for thumbnails; one separate worker for the monitor that always takes only the newest request. Cache textures by (path, time in ms, height), drop the oldest beyond 400. Thumbnails: one per ~110 px of strip.
 
 ## Words
-src/i18n.rs: `pub enum Lang {Tr, En}`, detection through GetUserDefaultUILanguage (primary id 0x1f = Turkish, else English), a function or macro giving both texts side by side so none can be forgotten. Decimal comma in Turkish. Choose plain words; no "muhteşem", no marketing. Settings (lang, ffmpeg folder) are saved as key=value in %APPDATA%\ekyeri\ayarlar.txt.
+src/i18n.rs: `pub enum Lang {Tr, En}`, detection through GetUserDefaultUILanguage (primary id 0x1f = Turkish, else English), a function or macro giving both texts side by side so none can be forgotten. Decimal comma in Turkish. Choose plain words; no "muhteşem", no marketing. Settings (lang, ffmpeg folder) are saved as key=value in %APPDATA%\tapesplice\ayarlar.txt.
 
 ## Debug hooks (needed for automated screenshots)
-Env `EKYERI_LANG=tr|en`; env `EKYERI_SHOT=path.png-less raw path`: after everything is loaded and 1.5 s idle, request ViewportCommand::Screenshot, write it as binary PPM (P6) to that path and exit. Env `EKYERI_VIEW=settings|short` opens that panel with clip 1 selected.
+Env `TAPESPLICE_LANG=tr|en`; env `TAPESPLICE_SHOT=path.png-less raw path`: after everything is loaded and 1.5 s idle, request ViewportCommand::Screenshot, write it as binary PPM (P6) to that path and exit. Env `TAPESPLICE_VIEW=settings|short` opens that panel with clip 1 selected.
 
 ## Accept
 `source tools/env_windows_gnu.sh && cargo build` has no errors and no warnings; `cargo test` passes; add unit tests for timecode formatting, the summary sentence in both languages and reorder logic.

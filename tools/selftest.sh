@@ -1,6 +1,6 @@
 #!/bin/bash
 # End-to-end check: joins awkward clips and measures frame count, spacing and sound sync.
-# usage: tools/selftest.sh path/to/ekyeri work_dir   (needs ffmpeg and python on PATH)
+# usage: tools/selftest.sh path/to/tapesplice work_dir   (needs ffmpeg and python on PATH)
 set -u
 E=$1; W=$2; HERE=$(cd "$(dirname "$0")" && (pwd -W 2>/dev/null || pwd)); mkdir -p "$W"; cd "$W" || exit 1
 FF="ffmpeg -nostdin -hide_banner -v error -y"

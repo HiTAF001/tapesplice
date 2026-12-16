@@ -1,14 +1,14 @@
-# Ekyeri
+# Tapesplice
 
 [Türkçe](README.tr.md)
 
 ## What it does
 
-Ekyeri joins videos from different cameras into one MP4. Clips that already match are copied without re-encoding; only the others are converted. The format that covers the most footage becomes the target. You can choose another clip as the reference.
+Tapesplice joins videos from different cameras into one MP4. Clips that already match are copied without re-encoding; only the others are converted. The format that covers the most footage becomes the target. You can choose another clip as the reference.
 
 ## What happens to your clips
 
-| Clip property | What Ekyeri does |
+| Clip property | What Tapesplice does |
 |---------------|------------------|
 | Different resolution | Scales to target resolution |
 | Portrait and landscape | Adds black bars to match target orientation |
@@ -20,7 +20,7 @@ Ekyeri joins videos from different cameras into one MP4. Clips that already matc
 
 ## Install
 
-Install FFmpeg as a separate program. Ekyeri does not bundle FFmpeg.
+Install FFmpeg as a separate program. Tapesplice does not bundle FFmpeg.
 
 ```
 winget install Gyan.FFmpeg
@@ -31,9 +31,9 @@ Encoders are tried in order: NVENC, Quick Sync, AMF, then x264 or x265. Only NVE
 ## Command line
 
 ```
-ekyeri plan CLIP...
-ekyeri join -o OUT.mp4 CLIP...
-ekyeri short -o OUT.mp4 --pos 0.5 CLIP
+tapesplice plan CLIP...
+tapesplice join -o OUT.mp4 CLIP...
+tapesplice short -o OUT.mp4 --pos 0.5 CLIP
 ```
 
 In PowerShell add `| Out-Host` at the end so the prompt waits for the result.
@@ -81,7 +81,7 @@ cargo test
 Run integration self-test:
 
 ```
-tools/selftest.sh EKYERI_EXE WORK_DIR
+tools/selftest.sh TAPESPLICE_EXE WORK_DIR
 ```
 
 The self-test needs bash, Python and FFmpeg. It makes awkward clips and measures frame count and sound sync.

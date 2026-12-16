@@ -1,4 +1,4 @@
-//! Editing-bench desktop window for Ekyeri (eframe/egui 0.31).
+//! Editing-bench desktop window for Tapesplice (eframe/egui 0.31).
 
 use crate::engine::{self, Event, Report};
 use crate::ff::{Caps, Codec, Tools};
@@ -179,7 +179,7 @@ pub fn run(initial_files: Vec<String>) -> i32 {
     let saved = SavedSettings::load();
     let paths: Vec<PathBuf> = initial_files.into_iter().map(PathBuf::from).collect();
     let viewport = egui::ViewportBuilder::default()
-        .with_title("ekyeri")
+        .with_title("tapesplice")
         .with_icon(Arc::new(make_icon()))
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([900.0, 600.0])
@@ -187,7 +187,7 @@ pub fn run(initial_files: Vec<String>) -> i32 {
     let options = eframe::NativeOptions { viewport, ..Default::default() };
 
     match eframe::run_native(
-        "ekyeri",
+        "tapesplice",
         options,
         Box::new(move |cc| {
             setup_style(&cc.egui_ctx);
@@ -196,7 +196,7 @@ pub fn run(initial_files: Vec<String>) -> i32 {
     ) {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("ekyeri: {e}");
+            eprintln!("tapesplice: {e}");
             1
         }
     }
@@ -318,7 +318,7 @@ fn setup_style(ctx: &egui::Context) {
 }
 
 fn parse_env_cut() -> Option<(f64, f64)> {
-    let raw = std::env::var("EKYERI_CUT").ok()?;
+    let raw = std::env::var("TAPESPLICE_CUT").ok()?;
     let (a, b) = raw.trim().split_once('-')?;
     let cin = a.trim().parse::<f64>().ok()?;
     let cout = b.trim().parse::<f64>().ok()?;
@@ -326,11 +326,11 @@ fn parse_env_cut() -> Option<(f64, f64)> {
 }
 
 fn parse_env_shot() -> Option<ShotState> {
-    let path = std::env::var("EKYERI_SHOT").ok()?;
+    let path = std::env::var("TAPESPLICE_SHOT").ok()?;
     if path.trim().is_empty() {
         return None;
     }
-    let trigger = match std::env::var("EKYERI_SHOT_AT").ok() {
+    let trigger = match std::env::var("TAPESPLICE_SHOT_AT").ok() {
         Some(v) => {
             let s = v.trim().to_ascii_lowercase();
             if s == "done" {
@@ -354,12 +354,12 @@ fn parse_env_shot() -> Option<ShotState> {
 }
 
 fn parse_env_run() -> Option<AutoRun> {
-    if let Ok(p) = std::env::var("EKYERI_RUN_SHORT") {
+    if let Ok(p) = std::env::var("TAPESPLICE_RUN_SHORT") {
         if !p.trim().is_empty() {
             return Some(AutoRun::Short(PathBuf::from(p)));
         }
     }
-    if let Ok(p) = std::env::var("EKYERI_RUN") {
+    if let Ok(p) = std::env::var("TAPESPLICE_RUN") {
         if !p.trim().is_empty() {
             return Some(AutoRun::Join(PathBuf::from(p)));
         }
@@ -376,7 +376,7 @@ impl App {
         let lang = Lang::from_env().or(saved.lang).unwrap_or_else(Lang::detect);
         let (tx, rx) = mpsc::channel();
 
-        let initial_view = std::env::var("EKYERI_VIEW").ok().and_then(|v| {
+        let initial_view = std::env::var("TAPESPLICE_VIEW").ok().and_then(|v| {
             match v.trim().to_ascii_lowercase().as_str() {
                 "settings" => Some(RightPanel::Settings),
                 "short" => Some(RightPanel::Short),
@@ -1113,7 +1113,7 @@ impl App {
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 ui.horizontal_centered(|ui| {
-                    ui.label(RichText::new("ekyeri").size(15.0).strong().color(INK));
+                    ui.label(RichText::new("tapesplice").size(15.0).strong().color(INK));
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let lang_label = match self.lang {
@@ -1673,8 +1673,8 @@ impl App {
             ui.add_space(10.0);
             ui.label(
                 RichText::new(self.lang.t(
-                    "Ekyeri videoları okumak ve birleştirmek için FFmpeg kullanır.",
-                    "Ekyeri uses FFmpeg to read and join videos.",
+                    "Tapesplice videoları okumak ve birleştirmek için FFmpeg kullanır.",
+                    "Tapesplice uses FFmpeg to read and join videos.",
                 ))
                 .size(13.0)
                 .color(INK2),

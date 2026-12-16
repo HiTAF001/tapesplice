@@ -9,11 +9,11 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-const HELP: &str = "ekyeri - join videos from different cameras, re-encoding only what has to be
+const HELP: &str = "tapesplice - join videos from different cameras, re-encoding only what has to be
 
-  ekyeri plan  CLIP...                       show what would happen
-  ekyeri join  -o OUT.mp4 CLIP...            join the clips in this order
-  ekyeri short -o OUT.mp4 [--pos 0..1] CLIP  cut a vertical 9:16 video
+  tapesplice plan  CLIP...                       show what would happen
+  tapesplice join  -o OUT.mp4 CLIP...            join the clips in this order
+  tapesplice short -o OUT.mp4 [--pos 0..1] CLIP  cut a vertical 9:16 video
 
 CLIP is a file name, optionally with trim points in seconds: video.mp4@12.5-40
 Options: --everywhere     re-encode everything to H.264 SDR
@@ -41,7 +41,7 @@ fn parse_take(t: &Tools, arg: &str) -> Result<Take, String> {
 pub fn run(args: &[String]) -> i32 {
     match go(args) {
         Ok(code) => code,
-        Err(e) => { eprintln!("ekyeri: {e}"); 1 }
+        Err(e) => { eprintln!("tapesplice: {e}"); 1 }
     }
 }
 

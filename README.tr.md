@@ -1,14 +1,14 @@
-# Ekyeri
+# Tapesplice
 
 [English](README.md)
 
 ## Ne yapar
 
-Ekyeri, farklı kameralardan gelen videoları tek bir MP4 dosyasında birleştirir. Zaten uyumlu olan klipler yeniden kodlanmadan kopyalanır; yalnızca uyumsuz olanlar dönüştürülür. Toplam süresi en uzun olan biçim hedef seçilir. Dilerseniz başka bir klibi referans olarak seçebilirsiniz.
+Tapesplice, farklı kameralardan gelen videoları tek bir MP4 dosyasında birleştirir. Zaten uyumlu olan klipler yeniden kodlanmadan kopyalanır; yalnızca uyumsuz olanlar dönüştürülür. Toplam süresi en uzun olan biçim hedef seçilir. Dilerseniz başka bir klibi referans olarak seçebilirsiniz.
 
 ## Kliplerinize ne olur
 
-| Klip özelliği | Ekyeri'nin yaptığı |
+| Klip özelliği | Tapesplice'ın yaptığı |
 |---------------|---------------------|
 | Farklı çözünürlük | Hedef çözünürlüğe ölçekler |
 | Dikey ve yatay | Hedef yönle eşleşmesi için siyah bantlar ekler |
@@ -20,7 +20,7 @@ Ekyeri, farklı kameralardan gelen videoları tek bir MP4 dosyasında birleştir
 
 ## Kurulum
 
-FFmpeg'i ayrı bir program olarak kurun. Ekyeri, FFmpeg'i pakete dahil etmez.
+FFmpeg'i ayrı bir program olarak kurun. Tapesplice, FFmpeg'i pakete dahil etmez.
 
 ```
 winget install Gyan.FFmpeg
@@ -31,9 +31,9 @@ Kodlayıcılar şu sırayla denenir: NVENC, Quick Sync, AMF, sonra x264 veya x26
 ## Komut satırı
 
 ```
-ekyeri plan CLIP...
-ekyeri join -o OUT.mp4 CLIP...
-ekyeri short -o OUT.mp4 --pos 0.5 CLIP
+tapesplice plan CLIP...
+tapesplice join -o OUT.mp4 CLIP...
+tapesplice short -o OUT.mp4 --pos 0.5 CLIP
 ```
 
 PowerShell'de komutun sonuna `| Out-Host` ekleyin; böylece terminal işin bitmesini bekler.
@@ -81,7 +81,7 @@ cargo test
 Bütünleşik öztesti çalıştırın:
 
 ```
-tools/selftest.sh EKYERI_EXE WORK_DIR
+tools/selftest.sh TAPESPLICE_EXE WORK_DIR
 ```
 
 Öztest, sorunlu klipler oluşturur ve kare sayısını ve ses eşzamanlılığını ölçer.

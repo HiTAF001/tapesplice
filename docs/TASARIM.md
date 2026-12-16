@@ -1,4 +1,4 @@
-# Ekyeri (geçici ad) – tasarım notları
+# Tapesplice (geçici ad) – tasarım notları
 
 Farklı kameralardan gelen videoları, mümkün olanı yeniden sıkıştırmadan tek dosyada birleştiren masaüstü uygulaması.
 Rust + egui (eframe 0.31), MIT. FFmpeg ayrı program olarak çalışır, pakete gömülmez.

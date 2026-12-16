@@ -43,7 +43,7 @@ impl Lang {
     }
 
     pub fn from_env() -> Option<Lang> {
-        let v = std::env::var("EKYERI_LANG").ok()?;
+        let v = std::env::var("TAPESPLICE_LANG").ok()?;
         match v.trim().to_ascii_lowercase().as_str() {
             "tr" => Some(Lang::Tr),
             "en" => Some(Lang::En),
@@ -84,12 +84,12 @@ impl SavedSettings {
     pub fn path() -> Option<PathBuf> {
         #[cfg(windows)]
         {
-            std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("ekyeri").join("ayarlar.txt"))
+            std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("tapesplice").join("ayarlar.txt"))
         }
         #[cfg(not(windows))]
         {
             std::env::var_os("HOME")
-                .map(|p| PathBuf::from(p).join(".config").join("ekyeri").join("ayarlar.txt"))
+                .map(|p| PathBuf::from(p).join(".config").join("tapesplice").join("ayarlar.txt"))
         }
     }
 
