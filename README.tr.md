@@ -20,6 +20,8 @@ Tapesplice, farklı kameralardan gelen videoları tek bir MP4 dosyasında birle�
 
 ## Kurulum
 
+`Tapesplice.exe` dosyasını [Sürümler](https://github.com/HiTAF001/tapesplice/releases/latest) sayfasından indirip açın; kurulum programı yoktur. Dosya imzalı olmadığı için Windows bilinmeyen yayımcı uyarısı verebilir.
+
 FFmpeg'i ayrı bir program olarak kurun. Tapesplice, FFmpeg'i pakete dahil etmez.
 
 ```

@@ -20,6 +20,8 @@ Tapesplice joins videos from different cameras into one MP4. Clips that already 
 
 ## Install
 
+Download `Tapesplice.exe` from [Releases](https://github.com/HiTAF001/tapesplice/releases/latest) and start it; there is no installer. The file is not signed, so Windows may warn about an unknown publisher.
+
 Install FFmpeg as a separate program. Tapesplice does not bundle FFmpeg.
 
 ```
