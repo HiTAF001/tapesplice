@@ -363,7 +363,7 @@ pub fn sound_label(lang: Lang, clip: &Clip) -> String {
             Lang::En => format!("{n} ch"),
         },
     };
-    let codec = if a.codec.is_empty() { "ses" } else { a.codec.as_str() };
+    let codec = if a.codec.is_empty() { lang.t("ses", "audio") } else { a.codec.as_str() };
     format!("{codec}, {khz}, {ch}")
 }
 

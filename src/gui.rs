@@ -101,9 +101,40 @@ struct ShotState {
     frames_after_ready: u32,
 }
 
+#[cfg(test)]
+struct TestRects {
+    strip_clips: Vec<Rect>,
+    scrub_track: Rect,
+    scrub_in_x: f32,
+    scrub_out_x: f32,
+    reset_trim_btn: Rect,
+    short_btn: Rect,
+    lang_btn: Rect,
+    short_crop_rect: Rect,
+    monitor_img_rect: Rect,
+}
+
+#[cfg(test)]
+impl Default for TestRects {
+    fn default() -> Self {
+        Self {
+            strip_clips: Vec::new(),
+            scrub_track: Rect::NOTHING,
+            scrub_in_x: 0.0,
+            scrub_out_x: 0.0,
+            reset_trim_btn: Rect::NOTHING,
+            short_btn: Rect::NOTHING,
+            lang_btn: Rect::NOTHING,
+            short_crop_rect: Rect::NOTHING,
+            monitor_img_rect: Rect::NOTHING,
+        }
+    }
+}
+
 struct App {
     lang: Lang,
     saved: SavedSettings,
+    persist_settings: bool,
     tools: Option<Tools>,
     tools_locating: bool,
     caps: Option<Caps>,
@@ -140,6 +171,8 @@ struct App {
     initial_view: Option<RightPanel>,
     initial_cut: Option<(f64, f64)>,
     auto_run: Option<AutoRun>,
+    #[cfg(test)]
+    rects: TestRects,
 }
 
 pub fn run(initial_files: Vec<String>) -> i32 {
@@ -367,6 +400,7 @@ impl App {
         App {
             lang,
             saved,
+            persist_settings: true,
             tools: None,
             tools_locating: true,
             caps: None,
@@ -401,6 +435,8 @@ impl App {
             initial_view,
             initial_cut,
             auto_run,
+            #[cfg(test)]
+            rects: TestRects::default(),
         }
     }
 
@@ -552,7 +588,7 @@ impl App {
                         if let Some((a, b)) = self.initial_cut.take() {
                             if let Some(t0) = self.takes.first_mut() {
                                 let dur = t0.clip.duration;
-                                let min_len = t0.clip.fps.step().max(0.1);
+                                let min_len = min_cut_len(t0);
                                 let cin = a.clamp(0.0, (dur - min_len).max(0.0));
                                 let cout = b.clamp((cin + min_len).min(dur), dur);
                                 t0.cut_in = cin;
@@ -876,19 +912,34 @@ impl App {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context) {
-        if self.takes.is_empty() || ctx.wants_keyboard_input() {
+        if self.takes.is_empty() || self.job.is_some() || ctx.wants_keyboard_input() {
             return;
         }
-        let running = self.job.is_some();
-        let (left, right, shift, key_i, key_o, del) = ctx.input(|i| {
-            (
-                i.key_pressed(Key::ArrowLeft),
-                i.key_pressed(Key::ArrowRight),
-                i.modifiers.shift,
-                i.key_pressed(Key::I),
-                i.key_pressed(Key::O),
-                i.key_pressed(Key::Delete),
-            )
+        let mut left = false;
+        let mut right = false;
+        let mut shift = false;
+        let mut key_i = false;
+        let mut key_o = false;
+        let mut del = false;
+        ctx.input(|i| {
+            for ev in &i.events {
+                if let egui::Event::Key { key, pressed: true, modifiers, .. } = ev {
+                    match key {
+                        Key::ArrowLeft => {
+                            left = true;
+                            shift |= modifiers.shift || i.modifiers.shift;
+                        }
+                        Key::ArrowRight => {
+                            right = true;
+                            shift |= modifiers.shift || i.modifiers.shift;
+                        }
+                        Key::I => key_i = true,
+                        Key::O => key_o = true,
+                        Key::Delete => del = true,
+                        _ => {}
+                    }
+                }
+            }
         });
 
         let Some(take) = self.takes.get_mut(self.selected) else {
@@ -896,7 +947,7 @@ impl App {
         };
         let dur = take.clip.duration;
         let step = if shift { 1.0 } else { take.clip.fps.step() };
-        let min_len = take.clip.fps.step().max(0.1);
+        let min_len = min_cut_len(take);
         let mut dirty = false;
 
         if left {
@@ -905,15 +956,15 @@ impl App {
         if right {
             self.playhead = (self.playhead + step).clamp(0.0, dur);
         }
-        if key_i && !running {
+        if key_i {
             take.cut_in = self.playhead.clamp(0.0, (take.cut_out - min_len).max(0.0));
             dirty = true;
         }
-        if key_o && !running {
+        if key_o {
             take.cut_out = self.playhead.clamp((take.cut_in + min_len).min(dur), dur);
             dirty = true;
         }
-        if del && !running {
+        if del {
             remove_take(
                 &mut self.takes,
                 self.selected,
@@ -1069,10 +1120,17 @@ impl App {
                             Lang::Tr => "TR / EN",
                             Lang::En => "EN / TR",
                         };
-                        if plain_text_button(ui, lang_label, false).clicked() {
+                        let lang_resp = plain_text_button(ui, lang_label, false);
+                        #[cfg(test)]
+                        {
+                            self.rects.lang_btn = lang_resp.rect;
+                        }
+                        if lang_resp.clicked() {
                             self.lang = self.lang.toggle();
                             self.saved.lang = Some(self.lang);
-                            save_settings_async(self.saved.clone());
+                            if self.persist_settings {
+                                save_settings_async(self.saved.clone());
+                            }
                         }
                         ui.add_space(6.0);
                         let settings_open = self.right_panel == RightPanel::Settings;
@@ -1322,16 +1380,24 @@ impl App {
                             ));
                             x += w + STRIP_GAP;
                         }
+                        #[cfg(test)]
+                        {
+                            self.rects.strip_clips = clip_rects.clone();
+                        }
 
                         for (i, rect) in clip_rects.iter().copied().enumerate() {
                             let Some(take) = self.takes.get(i) else { continue };
                             let id = ui.id().with(("strip_clip", i));
                             let resp = ui.interact(rect, id, Sense::click_and_drag());
-                            if resp.clicked() {
+                            if resp.clicked() && !running {
                                 clicked_idx = Some(i);
                             }
                             if resp.drag_started() && !running {
                                 self.dragging_clip = Some(i);
+                                if self.selected != i {
+                                    self.selected = i;
+                                    self.playhead = take.cut_in;
+                                }
                             }
 
                             let is_copy = self
@@ -1739,6 +1805,10 @@ impl App {
 
         let (dw, dh) = take.clip.display();
         let img_rect = fit_rect(monitor_rect, dw, dh);
+        #[cfg(test)]
+        {
+            self.rects.monitor_img_rect = img_rect;
+        }
 
         if let Some(fc) = &mut self.frames {
             let mw = monitor_rect.width().round().max(64.0) as u32;
@@ -1798,9 +1868,13 @@ impl App {
                 );
             }
             p.rect_stroke(crop_rect, CornerRadius::ZERO, stroke(2.0, RED), StrokeKind::Inside);
+            #[cfg(test)]
+            {
+                self.rects.short_crop_rect = crop_rect;
+            }
 
             let drag_resp = ui.interact(img_rect, ui.id().with("short_crop_drag"), Sense::drag());
-            if drag_resp.dragged() {
+            if drag_resp.dragged() && !running {
                 let d = drag_resp.drag_delta();
                 let slack_x = img_rect.width() - crop_rect.width();
                 let slack_y = img_rect.height() - crop_rect.height();
@@ -1857,42 +1931,48 @@ impl App {
 
         let resp = ui.interact(hit_rect, ui.id().with("monitor_scrub"), Sense::click_and_drag());
         let mut plan_dirty = false;
-        if resp.drag_started() || resp.clicked() {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let d_in = (pos.x - x_in).abs();
-                let d_out = (pos.x - x_out).abs();
-                if !running && d_in <= 9.0 && d_in <= d_out {
-                    self.scrub_drag = ScrubDrag::CutIn;
-                } else if !running && d_out <= 9.0 {
-                    self.scrub_drag = ScrubDrag::CutOut;
-                } else {
-                    self.scrub_drag = ScrubDrag::Playhead;
+        if !running {
+            if resp.drag_started() || resp.clicked() {
+                let origin = ui
+                    .ctx()
+                    .input(|i| i.pointer.press_origin())
+                    .or_else(|| resp.interact_pointer_pos());
+                if let Some(pos) = origin {
+                    let d_in = (pos.x - x_in).abs();
+                    let d_out = (pos.x - x_out).abs();
+                    if d_in <= 9.0 && d_in <= d_out {
+                        self.scrub_drag = ScrubDrag::CutIn;
+                    } else if d_out <= 9.0 {
+                        self.scrub_drag = ScrubDrag::CutOut;
+                    } else {
+                        self.scrub_drag = ScrubDrag::Playhead;
+                    }
                 }
             }
-        }
-        if (resp.dragged() || resp.clicked()) && self.scrub_drag != ScrubDrag::None {
-            if let Some(pos) = resp.interact_pointer_pos() {
-                let t = x_to_t(pos.x);
-                let min_len = take.clip.fps.step().max(0.1);
-                if let Some(cur) = self.takes.get_mut(self.selected) {
-                    match self.scrub_drag {
-                        ScrubDrag::Playhead => self.playhead = t,
-                        ScrubDrag::CutIn => {
-                            cur.cut_in = t.clamp(0.0, (cur.cut_out - min_len).max(0.0));
-                            self.playhead = cur.cut_in;
-                            plan_dirty = true;
+            if (resp.dragged() || resp.clicked()) && self.scrub_drag != ScrubDrag::None {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let t = x_to_t(pos.x);
+                    let min_len = min_cut_len(&take);
+                    if let Some(cur) = self.takes.get_mut(self.selected) {
+                        match self.scrub_drag {
+                            ScrubDrag::Playhead => self.playhead = t,
+                            ScrubDrag::CutIn => {
+                                cur.cut_in = t.clamp(0.0, (cur.cut_out - min_len).max(0.0));
+                                self.playhead = cur.cut_in;
+                                plan_dirty = true;
+                            }
+                            ScrubDrag::CutOut => {
+                                cur.cut_out = t.clamp((cur.cut_in + min_len).min(dur), dur);
+                                self.playhead = cur.cut_out;
+                                plan_dirty = true;
+                            }
+                            ScrubDrag::None => {}
                         }
-                        ScrubDrag::CutOut => {
-                            cur.cut_out = t.clamp((cur.cut_in + min_len).min(dur), dur);
-                            self.playhead = cur.cut_out;
-                            plan_dirty = true;
-                        }
-                        ScrubDrag::None => {}
                     }
                 }
             }
         }
-        if resp.drag_stopped() {
+        if resp.drag_stopped() || running {
             self.scrub_drag = ScrubDrag::None;
         }
         if plan_dirty {
@@ -1904,6 +1984,12 @@ impl App {
         let x_in = t_to_x(cur.cut_in);
         let x_out = t_to_x(cur.cut_out);
         let x_play = t_to_x(self.playhead);
+        #[cfg(test)]
+        {
+            self.rects.scrub_track = track;
+            self.rects.scrub_in_x = x_in;
+            self.rects.scrub_out_x = x_out;
+        }
 
         let p = ui.painter();
         p.rect_filled(track, CornerRadius::ZERO, WELL);
@@ -1978,7 +2064,7 @@ impl App {
         }
 
         ui.add_space(14.0);
-        let min_len = clip.fps.step().max(0.1);
+        let min_len = min_cut_len(&take);
         let dur = clip.duration;
         let is_trimmed = take.trimmed_start() || take.trimmed_end();
         let is_ref = self.options.reference == Some(self.selected);
@@ -1998,14 +2084,17 @@ impl App {
                     plan_dirty = true;
                 }
             }
-            if tape_button(
+            let reset_resp = tape_button(
                 ui,
                 self.lang.t("Kesimi geri al", "Reset trim"),
                 !running && is_trimmed,
                 false,
-            )
-            .clicked()
+            );
+            #[cfg(test)]
             {
+                self.rects.reset_trim_btn = reset_resp.rect;
+            }
+            if reset_resp.clicked() {
                 if let Some(cur) = self.takes.get_mut(self.selected) {
                     cur.cut_in = 0.0;
                     cur.cut_out = dur;
@@ -2016,14 +2105,17 @@ impl App {
 
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if tape_button(
+            let short_resp = tape_button(
                 ui,
                 self.lang.t("Dikey kısa video…", "Vertical short…"),
                 !running,
                 false,
-            )
-            .clicked()
+            );
+            #[cfg(test)]
             {
+                self.rects.short_btn = short_resp.rect;
+            }
+            if short_resp.clicked() {
                 self.right_panel = RightPanel::Short;
             }
             if tape_button(
@@ -2211,7 +2303,7 @@ impl App {
             ui.horizontal(|ui| {
                 let pct_text = fmt_percent(lang, (self.short_pos * 100.0).round() as u32);
                 let slider_w = (ui.available_width() - 44.0).max(60.0);
-                hairline_slider(ui, &mut self.short_pos, slider_w);
+                hairline_slider(ui, &mut self.short_pos, slider_w, !running);
                 ui.label(RichText::new(pct_text).size(12.0).color(INK));
             });
         });
@@ -2244,8 +2336,8 @@ impl App {
     }
 }
 
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl App {
+    fn ui(&mut self, ctx: &egui::Context) {
         self.poll_messages(ctx);
         if let Some(fc) = &mut self.frames {
             fc.poll(ctx);
@@ -2278,6 +2370,12 @@ impl eframe::App for App {
         }
 
         self.handle_shot(ctx);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.ui(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2351,23 +2449,30 @@ fn red_button(ui: &mut egui::Ui, text: &str, enabled: bool) -> Response {
     resp
 }
 
+/// Minimum remaining length when trimming: always at least 2 frames.
+fn min_cut_len(take: &Take) -> f64 {
+    2.0 * take.clip.fps.step()
+}
+
 /// Square hairline slider with a 3 px red tick as handle (no circle).
-fn hairline_slider(ui: &mut egui::Ui, value: &mut f64, width: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(24.0), 20.0), Sense::click_and_drag());
-    if resp.clicked() || resp.dragged() {
+fn hairline_slider(ui: &mut egui::Ui, value: &mut f64, width: f32, enabled: bool) -> Response {
+    let sense = if enabled { Sense::click_and_drag() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width.max(24.0), 20.0), sense);
+    if enabled && (resp.clicked() || resp.dragged()) {
         if let Some(pos) = resp.interact_pointer_pos() {
             *value = (((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0)) as f64;
         }
     }
     let y = rect.center().y.round();
     let p = ui.painter();
-    p.hline(rect.x_range(), y, stroke(1.0, INK));
-    p.vline(rect.left(), (y - 3.0)..=(y + 3.0), stroke(1.0, INK));
-    p.vline(rect.right(), (y - 3.0)..=(y + 3.0), stroke(1.0, INK));
+    let track_col = if enabled { INK } else { INK2 };
+    p.hline(rect.x_range(), y, stroke(1.0, track_col));
+    p.vline(rect.left(), (y - 3.0)..=(y + 3.0), stroke(1.0, track_col));
+    p.vline(rect.right(), (y - 3.0)..=(y + 3.0), stroke(1.0, track_col));
 
     let x = rect.left() + ((*value as f32).clamp(0.0, 1.0)) * rect.width();
     let handle = Rect::from_center_size(Pos2::new(x, y), Vec2::new(3.0, 14.0));
-    p.rect_filled(handle, CornerRadius::ZERO, RED);
+    p.rect_filled(handle, CornerRadius::ZERO, if enabled { RED } else { INK2 });
     resp
 }
 
@@ -2675,5 +2780,488 @@ mod tests {
         assert_eq!((icon.width, icon.height), (64, 64));
         assert_eq!(icon.rgba.len(), 64 * 64 * 4);
         assert_eq!(&icon.rgba[0..4], &[INK.r(), INK.g(), INK.b(), 255]);
+    }
+
+    fn fake_clip(name: &str, dur: f64, w: u32, h: u32, fps: u32, light: crate::probe::Light) -> Clip {
+        use crate::probe::{Audio, Color, Rat};
+        let fps = Rat::new(fps, 1);
+        Clip {
+            path: PathBuf::from(format!("fake_dir/{name}")),
+            size: 500_000_000,
+            duration: dur,
+            start: 0.0,
+            video_start: 0.0,
+            codec_name: if light == crate::probe::Light::Sdr { "hevc".into() } else { "h264".into() },
+            codec: Some(if light == crate::probe::Light::Sdr { Codec::Hevc } else { Codec::H264 }),
+            w,
+            h,
+            rotation: 0,
+            sar: 1.0,
+            ten_bit: false,
+            plain: true,
+            interlaced: false,
+            fps,
+            frames: Some((dur * fps.f()).round() as u64),
+            preroll: 0,
+            color: Color { light, ..Color::sdr() },
+            dolby_vision: false,
+            bitrate: 40_000_000,
+            extradata: String::new(),
+            b_frames: false,
+            audio: Some(Audio { codec: "aac".into(), aac_lc: true, rate: 48000, channels: 2 }),
+            audio_index: 0,
+            created: String::new(),
+        }
+    }
+
+    struct Harness {
+        ctx: egui::Context,
+        app: App,
+        time: f64,
+    }
+
+    impl Harness {
+        fn new(lang: Lang) -> Harness {
+            use crate::ff::Encoder;
+            use crate::probe::Light;
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let (tx, rx) = mpsc::channel();
+            let takes = vec![
+                Take::new(fake_clip("clip_1.mp4", 30.0, 3840, 2160, 30, Light::Sdr)),
+                Take::new(fake_clip("clip_2.mp4", 45.0, 3840, 2160, 30, Light::Sdr)),
+                Take::new(fake_clip("clip_3.mp4", 20.0, 1920, 1080, 60, Light::Hlg)),
+            ];
+            let options = Options::default();
+            let p = plan(&takes, &options);
+            let app = App {
+                lang,
+                saved: SavedSettings::default(),
+                persist_settings: false,
+                tools: Some(Tools {
+                    ffmpeg: PathBuf::from("fake_dir/ffmpeg.exe"),
+                    ffprobe: PathBuf::from("fake_dir/ffprobe.exe"),
+                }),
+                tools_locating: false,
+                caps: Some(Caps {
+                    h264: Encoder::Nvenc,
+                    hevc: Encoder::Nvenc,
+                    hevc10: Encoder::Nvenc,
+                    placebo: true,
+                }),
+                caps_loading: false,
+                frames: None,
+                takes,
+                options,
+                plan: p,
+                free_bytes: Some(200_000_000_000),
+                free_dir: Some(PathBuf::from("fake_dir")),
+                free_loading: false,
+                selected: 0,
+                playhead: 0.0,
+                short_pos: 0.5,
+                right_panel: RightPanel::Sheet,
+                scrub_drag: ScrubDrag::None,
+                dragging_clip: None,
+                probing: 0,
+                dialog_open: false,
+                unreadable: Vec::new(),
+                pending_initial: Vec::new(),
+                job: None,
+                finish: FinishState::None,
+                closing_since: None,
+                tx,
+                rx,
+                shot: None,
+                initial_view: None,
+                initial_cut: None,
+                auto_run: None,
+                rects: TestRects::default(),
+            };
+            let mut h = Harness { ctx, app, time: 0.0 };
+            h.step(vec![]);
+            h.step(vec![]);
+            h
+        }
+
+        fn step(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
+            self.time += 0.05;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1180.0, 760.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            self.ctx.run(input, |ctx| self.app.ui(ctx))
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.step(vec![egui::Event::PointerMoved(pos)]);
+            self.step(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.step(vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.step(vec![]);
+        }
+
+        fn drag(&mut self, from: Pos2, to: Pos2) {
+            self.step(vec![egui::Event::PointerMoved(from)]);
+            self.step(vec![egui::Event::PointerButton {
+                pos: from,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            for k in 1..=5 {
+                let t = k as f32 / 5.0;
+                let p = Pos2::new(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
+                self.step(vec![egui::Event::PointerMoved(p)]);
+            }
+            self.step(vec![egui::Event::PointerButton {
+                pos: to,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            self.step(vec![]);
+        }
+
+        fn press_key(&mut self, key: Key, shift: bool) {
+            let modifiers = egui::Modifiers { shift, ..Default::default() };
+            self.step(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]);
+            self.step(vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers,
+            }]);
+        }
+
+        fn clip_names(&self) -> Vec<String> {
+            self.app.takes.iter().map(|t| t.clip.name()).collect()
+        }
+    }
+
+    fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn test_a_click_strip_selects_clip_2() {
+        let mut h = Harness::new(Lang::Tr);
+        assert_eq!(h.app.selected, 0);
+        assert_eq!(h.app.rects.strip_clips.len(), 3);
+        let clip2_pos = h.app.rects.strip_clips[1].center();
+        h.click(clip2_pos);
+        assert_eq!(h.app.selected, 1);
+    }
+
+    #[test]
+    fn test_b_drag_clip_1_behind_clip_3_reorders_and_tracks_selection_and_ref() {
+        let mut h = Harness::new(Lang::Tr);
+        // Select clip 1 (index 0) and pin clip 2 (index 1) as reference.
+        h.app.selected = 0;
+        h.app.options.reference = Some(1);
+        h.step(vec![]);
+        let from = h.app.rects.strip_clips[0].center();
+        let to = Pos2::new(h.app.rects.strip_clips[2].right() - 2.0, h.app.rects.strip_clips[2].center().y);
+        h.drag(from, to);
+
+        assert_eq!(h.clip_names(), vec!["clip_2.mp4", "clip_3.mp4", "clip_1.mp4"]);
+        // Selection followed moved clip_1 to index 2.
+        assert_eq!(h.app.selected, 2);
+        assert_eq!(h.app.takes[h.app.selected].clip.name(), "clip_1.mp4");
+        // Chosen reference clip_2 still points to clip_2 (now index 0).
+        assert_eq!(h.app.options.reference, Some(0));
+        assert_eq!(h.app.takes[0].clip.name(), "clip_2.mp4");
+    }
+
+    #[test]
+    fn test_c_drag_scrub_in_and_out_marks_clamps_to_at_least_two_frames() {
+        let mut h = Harness::new(Lang::Tr);
+        let track = h.app.rects.scrub_track;
+        let y = track.center().y;
+        let two_frames = 2.0 * h.app.takes[0].clip.fps.step();
+
+        // Drag in mark to ~25% of track.
+        let in_start = Pos2::new(h.app.rects.scrub_in_x, y);
+        let in_target = Pos2::new(track.left() + track.width() * 0.25, y);
+        h.drag(in_start, in_target);
+        assert!(h.app.takes[0].cut_in > 5.0 && h.app.takes[0].cut_in < 10.0);
+
+        // Drag out mark to ~75% of track.
+        let out_start = Pos2::new(h.app.rects.scrub_out_x, y);
+        let out_target = Pos2::new(track.left() + track.width() * 0.75, y);
+        h.drag(out_start, out_target);
+        assert!(h.app.takes[0].cut_out > 20.0 && h.app.takes[0].cut_out < 25.0);
+
+        // Try dragging in mark far past out mark: must never pass out, at least 2 frames remain.
+        let cur_out = h.app.takes[0].cut_out;
+        let in_now = Pos2::new(h.app.rects.scrub_in_x, y);
+        h.drag(in_now, Pos2::new(track.right(), y));
+        assert!(h.app.takes[0].cut_in < cur_out);
+        assert!(h.app.takes[0].cut_out - h.app.takes[0].cut_in >= two_frames - 1e-6);
+
+        // Try dragging out mark far past in mark: must never pass in, at least 2 frames remain.
+        let cur_in = h.app.takes[0].cut_in;
+        let out_now = Pos2::new(h.app.rects.scrub_out_x, y);
+        h.drag(out_now, Pos2::new(track.left(), y));
+        assert!(h.app.takes[0].cut_out > cur_in);
+        assert!(h.app.takes[0].cut_out - h.app.takes[0].cut_in >= two_frames - 1e-6);
+    }
+
+    #[test]
+    fn test_d_keys_i_o_arrows_and_delete_including_last_clip() {
+        let mut h = Harness::new(Lang::Tr);
+        let frame_step = h.app.takes[0].clip.fps.step();
+
+        // Right = +1 frame, Shift+Right = +1 s, Left = -1 frame.
+        h.press_key(Key::ArrowRight, false);
+        assert!((h.app.playhead - frame_step).abs() < 1e-6);
+        h.press_key(Key::ArrowRight, true);
+        assert!((h.app.playhead - (1.0 + frame_step)).abs() < 1e-6);
+        h.press_key(Key::ArrowLeft, false);
+        assert!((h.app.playhead - 1.0).abs() < 1e-6);
+
+        // I sets cut_in at playhead (1.0).
+        h.press_key(Key::I, false);
+        assert!((h.app.takes[0].cut_in - 1.0).abs() < 1e-6);
+
+        // Move to 5.0 and press O to set cut_out.
+        for _ in 0..4 {
+            h.press_key(Key::ArrowRight, true);
+        }
+        h.press_key(Key::O, false);
+        assert!((h.app.takes[0].cut_out - 5.0).abs() < 1e-6);
+
+        // Pin clip 3 (index 2) as reference, delete clip 1 (index 0): reference shifts to 1, selection stays 0.
+        h.app.options.reference = Some(2);
+        h.press_key(Key::Delete, false);
+        assert_eq!(h.clip_names(), vec!["clip_2.mp4", "clip_3.mp4"]);
+        assert_eq!(h.app.selected, 0);
+        assert_eq!(h.app.options.reference, Some(1));
+
+        // Select last clip (index 1, which is the reference) and delete it: reference becomes None, selected clamps to 0.
+        h.app.selected = 1;
+        h.press_key(Key::Delete, false);
+        assert_eq!(h.clip_names(), vec!["clip_2.mp4"]);
+        assert_eq!(h.app.selected, 0);
+        assert_eq!(h.app.options.reference, None);
+
+        // Delete the final remaining clip: bench becomes empty cleanly without panicking.
+        h.press_key(Key::Delete, false);
+        assert!(h.app.takes.is_empty());
+        assert_eq!(h.app.selected, 0);
+        assert_eq!(h.app.options.reference, None);
+        assert!(h.app.plan.is_none());
+        h.step(vec![]);
+    }
+
+    #[test]
+    fn test_e_reset_trim_button_resets_cut() {
+        let mut h = Harness::new(Lang::Tr);
+        h.app.takes[0].cut_in = 4.0;
+        h.app.takes[0].cut_out = 20.0;
+        h.step(vec![]);
+        let btn = h.app.rects.reset_trim_btn.center();
+        h.click(btn);
+        assert_eq!(h.app.takes[0].cut_in, 0.0);
+        assert_eq!(h.app.takes[0].cut_out, h.app.takes[0].clip.duration);
+    }
+
+    #[test]
+    fn test_f_running_join_locks_all_editing_interactions() {
+        let mut h = Harness::new(Lang::Tr);
+        h.app.takes[0].cut_in = 3.0;
+        h.app.takes[0].cut_out = 22.0;
+        h.app.playhead = 10.0;
+        h.app.options.reference = Some(1);
+        h.app.job = Some(RunningJob {
+            is_short: false,
+            hevc_note: false,
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: None,
+            done: 0.4,
+            at: 12.0,
+            left: Some(20.0),
+            take: 0,
+            checking: None,
+        });
+        h.step(vec![]);
+
+        // a) Click clip 2 in strip
+        let clip2 = h.app.rects.strip_clips[1].center();
+        h.click(clip2);
+        assert_eq!(h.app.selected, 0);
+
+        // b) Drag clip 1 behind clip 3
+        let from = h.app.rects.strip_clips[0].center();
+        let to = Pos2::new(h.app.rects.strip_clips[2].right() - 2.0, from.y);
+        h.drag(from, to);
+        assert_eq!(h.clip_names(), vec!["clip_1.mp4", "clip_2.mp4", "clip_3.mp4"]);
+
+        // c) Drag in and out marks on scrub line
+        let track = h.app.rects.scrub_track;
+        let y = track.center().y;
+        h.drag(Pos2::new(h.app.rects.scrub_in_x, y), Pos2::new(track.center().x, y));
+        h.drag(Pos2::new(h.app.rects.scrub_out_x, y), Pos2::new(track.center().x, y));
+        assert_eq!(h.app.takes[0].cut_in, 3.0);
+        assert_eq!(h.app.takes[0].cut_out, 22.0);
+        assert_eq!(h.app.playhead, 10.0);
+
+        // d) Keys I, O, Left, Right, Shift+Right, Delete
+        for (k, sh) in [
+            (Key::ArrowRight, false),
+            (Key::ArrowRight, true),
+            (Key::ArrowLeft, false),
+            (Key::I, false),
+            (Key::O, false),
+            (Key::Delete, false),
+        ] {
+            h.press_key(k, sh);
+        }
+        assert_eq!(h.app.takes.len(), 3);
+        assert_eq!(h.app.playhead, 10.0);
+        assert_eq!(h.app.takes[0].cut_in, 3.0);
+        assert_eq!(h.app.takes[0].cut_out, 22.0);
+
+        // e) 'Kesimi geri al' button
+        let reset_btn = h.app.rects.reset_trim_btn.center();
+        h.click(reset_btn);
+        assert_eq!(h.app.takes[0].cut_in, 3.0);
+        assert_eq!(h.app.takes[0].cut_out, 22.0);
+    }
+
+    #[test]
+    fn test_g_drag_short_red_frame_moves_and_clamps_0_to_1() {
+        let mut h = Harness::new(Lang::Tr);
+        let short_btn = h.app.rects.short_btn.center();
+        h.click(short_btn);
+        assert_eq!(h.app.right_panel, RightPanel::Short);
+        assert!((h.app.short_pos - 0.5).abs() < 1e-6);
+
+        // Drag red 9:16 frame rightwards -> short_pos increases.
+        let c = h.app.rects.short_crop_rect.center();
+        h.drag(c, Pos2::new(c.x + 80.0, c.y));
+        assert!(h.app.short_pos > 0.55 && h.app.short_pos < 1.0);
+
+        // Drag far right -> clamps to 1.0.
+        let c = h.app.rects.short_crop_rect.center();
+        h.drag(c, Pos2::new(h.app.rects.monitor_img_rect.right() + 300.0, c.y));
+        assert!((h.app.short_pos - 1.0).abs() < 1e-6);
+
+        // Drag far left -> clamps to 0.0.
+        let c = h.app.rects.short_crop_rect.center();
+        h.drag(c, Pos2::new(h.app.rects.monitor_img_rect.left() - 300.0, c.y));
+        assert!((h.app.short_pos - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_h_language_button_switches_all_labels_no_turkish_in_english() {
+        let mut h = Harness::new(Lang::Tr);
+        assert_eq!(h.app.lang, Lang::Tr);
+        let out_tr = h.step(vec![]);
+        let tr_texts = collect_texts(&out_tr.shapes).join(" | ");
+        assert!(tr_texts.contains("Birleştir…"));
+        assert!(tr_texts.contains("Dosya ekle"));
+
+        // Click top-bar language button to switch to English.
+        let lang_pos = h.app.rects.lang_btn.center();
+        h.click(lang_pos);
+        assert_eq!(h.app.lang, Lang::En);
+
+        let turkish_only = ['ğ', 'Ğ', 'ş', 'Ş', 'ı', 'İ'];
+        let check_no_turkish = |panel_name: &str, out: &egui::FullOutput| {
+            for t in collect_texts(&out.shapes) {
+                assert!(
+                    !t.chars().any(|c| turkish_only.contains(&c)),
+                    "Turkish letter found in English {panel_name} text: {t:?}"
+                );
+            }
+        };
+
+        // Check Sheet view (on both a copied clip and a re-encoded clip).
+        h.app.selected = 0;
+        let out_sheet0 = h.step(vec![]);
+        let joined0 = collect_texts(&out_sheet0.shapes).join(" | ");
+        assert!(joined0.contains("Join…"));
+        assert!(joined0.contains("Add files"));
+        check_no_turkish("Sheet (copied)", &out_sheet0);
+
+        h.app.selected = 2;
+        let out_sheet2 = h.step(vec![]);
+        check_no_turkish("Sheet (re-encoded)", &out_sheet2);
+
+        // Check Settings view.
+        h.app.right_panel = RightPanel::Settings;
+        let out_settings = h.step(vec![]);
+        let settings_text = collect_texts(&out_settings.shapes).join(" | ");
+        assert!(settings_text.contains("Keep the quality"));
+        assert!(settings_text.contains("Plays everywhere"));
+        check_no_turkish("Settings", &out_settings);
+
+        // Check Short view.
+        h.app.right_panel = RightPanel::Short;
+        let out_short = h.step(vec![]);
+        let short_text = collect_texts(&out_short.shapes).join(" | ");
+        assert!(short_text.contains("Vertical short"));
+        assert!(short_text.contains("50%"));
+        check_no_turkish("Short", &out_short);
+
+        // Check Empty state.
+        h.app.takes.clear();
+        h.app.plan = None;
+        h.app.right_panel = RightPanel::Sheet;
+        let out_empty = h.step(vec![]);
+        check_no_turkish("Empty", &out_empty);
+
+        // Check FFmpeg-missing state.
+        h.app.tools = None;
+        let out_missing = h.step(vec![]);
+        check_no_turkish("FFmpeg missing", &out_missing);
+    }
+
+    #[test]
+    fn test_i_idle_repaint_delay_is_max() {
+        let mut h = Harness::new(Lang::Tr);
+        // Advance time past any initial egui layout/animation settling.
+        for _ in 0..5 {
+            h.time += 1.0;
+            h.step(vec![]);
+        }
+        h.time += 1.0;
+        let out = h.step(vec![]);
+        let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert_eq!(delay, Duration::MAX, "Expected no scheduled repaint when idle, got {delay:?}");
     }
 }
