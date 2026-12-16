@@ -88,6 +88,18 @@ tools/selftest.sh TAPESPLICE_EXE WORK_DIR
 
 The self-test needs bash, Python and FFmpeg. It makes awkward clips and measures frame count and sound sync.
 
+## Code signing policy
+
+Releases are not signed yet. The project is preparing an application to the SignPath Foundation. Once it is accepted: free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+- Committers, reviewers and approvers: [HiTAF001](https://github.com/HiTAF001)
+- Releases are built by GitHub Actions from the source code in this repository. Each signature is approved by hand.
+- Changes from other people are reviewed before they are merged.
+
+Privacy: this program will not transfer any information to other networked systems. Videos are processed on your own computer by FFmpeg. The only thing it stores is a small settings file (language and FFmpeg folder) in `%APPDATA%\tapesplice`.
+
+To remove the program, delete `Tapesplice.exe` and that folder.
+
 ## Licence
 
 MIT. FFmpeg has its own licence and is not part of this program.

@@ -28,6 +28,13 @@ jobs:
           if grep -aiqE 'vcruntime[0-9]+[a-z0-9_]*\.dll|msvcp[0-9]+\.dll' dist/Tapesplice.exe; then
             echo "needs the Visual C++ runtime"; exit 1
           fi
+      - name: Check product name and version
+        shell: pwsh
+        run: |
+          $v = (Get-Item dist/Tapesplice.exe).VersionInfo
+          $want = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "$($v.ProductName) | $($v.ProductVersion) | $($v.FileVersion)"
+          if ($v.ProductName -ne 'Tapesplice' -or $v.ProductVersion -notlike "$want*") { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: windows

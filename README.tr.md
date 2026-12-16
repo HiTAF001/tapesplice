@@ -88,6 +88,18 @@ tools/selftest.sh TAPESPLICE_EXE WORK_DIR
 
 Öztest, sorunlu klipler oluşturur ve kare sayısını ve ses eşzamanlılığını ölçer.
 
+## Kod imzalama politikası (Code signing policy)
+
+Sürümler henüz imzalı değil. SignPath Foundation başvurusu hazırlanıyor. Kabul edilirse ücretsiz kod imzalama hizmetini [SignPath.io](https://about.signpath.io/), sertifikayı [SignPath Foundation](https://signpath.org/) sağlayacak.
+
+- Geliştiren, inceleyen ve onaylayan: [HiTAF001](https://github.com/HiTAF001)
+- Sürümler, bu depodaki kaynak koddan GitHub Actions ile derlenir. Her imza elle onaylanır.
+- Başkalarından gelen değişiklikler birleştirilmeden önce incelenir.
+
+Gizlilik: Bu program başka hiçbir sisteme bilgi göndermez. Videolar FFmpeg ile kendi bilgisayarınızda işlenir. Sakladığı tek şey, `%APPDATA%\tapesplice` klasöründeki küçük ayar dosyasıdır (dil ve FFmpeg klasörü).
+
+Programı kaldırmak için `Tapesplice.exe` dosyasını ve bu klasörü silin.
+
 ## Lisans
 
 MIT. FFmpeg kendi lisansına sahiptir ve bu programın parçası değildir.
